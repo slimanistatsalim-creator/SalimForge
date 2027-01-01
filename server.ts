@@ -2785,6 +2785,57 @@ app.post('/api/build-app', (req: Request, res: Response) => {
 
           if (tarResp && tarResp.body) {
             const ws = fs.createWriteStream(tarPath);
+            let streamErrState: Error | null = null;
+            const onStreamFatal = (err: Error) => {
+              streamErrState = err;
+            };
+            ws.once('error', onStreamFatal);
+
+            const waitForDrain = () =>
+              new Promise<void>((resolve, reject) => {
+                if (streamErrState) {
+                  reject(streamErrState);
+                  return;
+                }
+                const cleanupListeners = () => {
+                  ws.off('drain', onDrain);
+                  ws.off('error', onErr);
+                };
+                const onDrain = () => {
+                  cleanupListeners();
+                  resolve();
+                };
+                const onErr = (err: Error) => {
+                  cleanupListeners();
+                  reject(err);
+                };
+                ws.once('drain', onDrain);
+                ws.once('error', onErr);
+              });
+
+            const finishWriteStream = () =>
+              new Promise<void>((resolve, reject) => {
+                if (streamErrState) {
+                  reject(streamErrState);
+                  return;
+                }
+                const cleanupListeners = () => {
+                  ws.off('finish', onFinish);
+                  ws.off('error', onErr);
+                };
+                const onFinish = () => {
+                  cleanupListeners();
+                  resolve();
+                };
+                const onErr = (err: Error) => {
+                  cleanupListeners();
+                  reject(err);
+                };
+                ws.once('finish', onFinish);
+                ws.once('error', onErr);
+                ws.end();
+              });
+
             let downloadedBytes = 0;
             let lastProgressAt = Date.now();
             const reader = tarResp.body.getReader();
@@ -2794,6 +2845,10 @@ app.post('/api/build-app', (req: Request, res: Response) => {
                   await reader.cancel().catch(() => {});
                   throw new Error('Build cancelled.');
                 }
+                if (streamErrState) {
+                  await reader.cancel().catch(() => {});
+                  throw streamErrState;
+                }
                 const { done, value } = await reader.read();
                 if (done) break;
                 downloadedBytes += value.byteLength;
@@ -2802,10 +2857,7 @@ app.post('/api/build-app', (req: Request, res: Response) => {
                   throw new Error('Repository archive exceeds the 120 MB download limit.');
                 }
                 if (!ws.write(value)) {
-                  await new Promise<void>((resolve, reject) => {
-                    ws.once('drain', resolve);
-                    ws.once('error', reject);
-                  });
+                  await waitForDrain();
                 }
                 const now = Date.now();
                 if (now - lastProgressAt >= 2000) {
@@ -2813,14 +2865,12 @@ app.post('/api/build-app', (req: Request, res: Response) => {
                   pushLog('info', `Downloading repository archive... ${(downloadedBytes / (1024 * 1024)).toFixed(1)} MB`);
                 }
               }
-              await new Promise<void>((resolve, reject) => {
-                ws.once('finish', resolve);
-                ws.once('error', reject);
-                ws.end();
-              });
+              await finishWriteStream();
             } catch (streamErr) {
               ws.destroy();
               throw streamErr;
+            } finally {
+              ws.off('error', onStreamFatal);
             }
 
             pushLog('info', `Downloaded ${(downloadedBytes / (1024 * 1024)).toFixed(2)} MB archive. Extracting...`);
@@ -2875,6 +2925,8 @@ app.post('/api/build-app', (req: Request, res: Response) => {
               '-c', 'core.hooksPath=/dev/null',
               '-c', 'protocol.file.allow=never',
               '-c', 'protocol.http.allow=never',
+              '-c', 'http.lowSpeedLimit=1024',
+              '-c', 'http.lowSpeedTime=45',
               'clone',
               '--depth=1',
               '--single-branch',
@@ -2885,7 +2937,7 @@ app.post('/api/build-app', (req: Request, res: Response) => {
               '.',
             ],
             tempDir,
-            150000,
+            300000,
             (level, text) => pushLog(level, text),
             { GIT_TERMINAL_PROMPT: '0' },
             job.abortController.signal,
