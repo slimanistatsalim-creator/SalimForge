@@ -13,6 +13,7 @@ interface ExportsViewProps {
   exportingTarget: ExportTargetId | null;
   exportProgress?: { target: ExportTargetId; percent: number; loadedBytes: number; totalBytes: number } | null;
   onExport: (target: ExportTargetId) => void;
+  onExportSelfDesktop?: (target: ExportTargetId) => void;
   onStartBuild: () => void;
   buildingApp: boolean;
 }
@@ -149,6 +150,7 @@ export function ExportsView({
   exportingTarget,
   exportProgress = null,
   onExport,
+  onExportSelfDesktop,
   onStartBuild,
   buildingApp,
 }: ExportsViewProps) {
@@ -172,15 +174,17 @@ export function ExportsView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          <button
-            type="button"
-            disabled={buildingApp}
-            onClick={onStartBuild}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-md bg-[#111827] dark:bg-[#F1F3F7] text-white dark:text-[#0D1016] hover:bg-[#1F2937] dark:hover:bg-white disabled:opacity-50 transition-colors whitespace-nowrap"
-          >
-            {buildingApp ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
-            {buildingApp ? t.buildingApp : hasBuiltApp ? t.rebuildAppBtn : t.buildAppBtn}
-          </button>
+          {repo.sourceKind !== 'url' && (
+            <button
+              type="button"
+              disabled={buildingApp}
+              onClick={onStartBuild}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-md bg-[#111827] dark:bg-[#F1F3F7] text-white dark:text-[#0D1016] hover:bg-[#1F2937] dark:hover:bg-white disabled:opacity-50 transition-colors whitespace-nowrap"
+            >
+              {buildingApp ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
+              {buildingApp ? t.buildingApp : hasBuiltApp ? t.rebuildAppBtn : t.buildAppBtn}
+            </button>
+          )}
 
           <button
             type="button"
@@ -299,7 +303,7 @@ export function ExportsView({
           <span aria-hidden="true">·</span>
           <span>
             {hasBuiltApp
-              ? `${t.exportReadyLabel} (${repo.embeddedFileCount ?? 0} files)`
+              ? `${t.exportReadyLabel} (${repo.embeddedFileCount ?? 0} files${repo.hasFullStackBackend ? (lang === 'ar' ? ' · خادم خلفي مدمج' : ' · full-stack backend') : ''})`
               : hasAppUrl
                 ? config.appUrl
                 : t.exportBuildKitLabel}
@@ -309,6 +313,53 @@ export function ExportsView({
           {config.width} × {config.height} px
         </span>
       </div>
+
+      {/* Self-Export Full-Stack BloodForge Desktop */}
+      {onExportSelfDesktop && (
+        <div className="border border-[#E2E6EC] dark:border-[#232936] rounded-lg bg-white dark:bg-[#131720] p-5 flex flex-wrap items-center justify-between gap-4">
+          <div className="min-w-0">
+            <h3 className="font-display text-sm font-semibold text-[#111827] dark:text-[#F8FAFC]">
+              {lang === 'ar'
+                ? 'تصدير BloodForge نفسه كـ تطبيق سطح مكتب كامل'
+                : 'Export BloodForge Itself (Full-Stack Desktop)'}
+            </h3>
+            <p className="text-xs text-[#4B5563] dark:text-[#A3ADBD] mt-1 max-w-2xl">
+              {lang === 'ar'
+                ? 'يضمّن الواجهة الأمامية والخادم الخلفي الكامل (/api/*) داخل ملف تنفيذي واحد يعمل محلياً على 127.0.0.1 دون خطأ المسارات المفقودة.'
+                : 'Bundles both the frontend and the full Express /api/* backend inside one standalone desktop executable running locally on 127.0.0.1.'}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {([
+              { id: 'win-x64-exe' as ExportTargetId, en: 'Windows .EXE', ar: 'ويندوز EXE' },
+              { id: 'win-x64-portable' as ExportTargetId, en: 'Windows Portable', ar: 'ويندوز بورتابل' },
+              { id: 'linux-x64' as ExportTargetId, en: 'Linux x64', ar: 'لينكس' },
+            ]).map((item) => {
+              const active = exportingTarget === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  disabled={exportingTarget !== null}
+                  onClick={() => onExportSelfDesktop(item.id)}
+                  className={`h-8 px-3 rounded-md text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed ${
+                    item.id === 'win-x64-exe'
+                      ? 'bg-[#9F1239] text-white hover:bg-[#881337]'
+                      : 'border border-[#D7DCE5] dark:border-[#2A3140] text-[#111827] dark:text-[#F1F3F7] hover:bg-[#F3F4F6] dark:hover:bg-[#1D2330]'
+                  }`}
+                >
+                  {active ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                  {active && exportProgress && exportProgress.target === item.id && exportProgress.totalBytes > 0
+                    ? `${exportProgress.percent}%`
+                    : lang === 'ar'
+                      ? item.ar
+                      : item.en}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
       <GitHubReleaseModal
         open={releaseModalOpen}
         onClose={() => setReleaseModalOpen(false)}

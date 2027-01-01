@@ -4,7 +4,7 @@ export type WindowsArch = 'x86' | 'x86_64' | 'aarch64';
 export type PackageFormat = 'exe' | 'portable' | 'nsis' | 'msix';
 export type WindowChrome = 'native' | 'frameless' | 'tray';
 export type BloodCapability = '.Fs' | '.Net' | '.Proc' | '.Stdio' | '.Env' | '.Clipboard';
-export type SourceKind = 'github' | 'zip';
+export type SourceKind = 'github' | 'zip' | 'url';
 
 export type ExportTargetId =
   | 'win-x64-exe'
@@ -33,6 +33,7 @@ export interface BuildResult {
   totalBytes: number;
   buildDurationMs: number;
   builtDir: string;
+  hasFullStackBackend?: boolean;
 }
 
 export interface GitHubContentEntry {
@@ -87,6 +88,9 @@ export interface InspectedRepo {
   isSourceOnlyVite?: boolean;
   hasBuildScript?: boolean;
   embeddedFileCount?: number;
+  hasFullStackBackend?: boolean;
+  iframeAllowed?: boolean;
+  webIconUrl?: string | null;
   detected: DetectedStack;
   inspectedAt: string;
 }
@@ -126,4 +130,38 @@ export interface HistoryRecord {
   config: DesktopConfig;
   savedAt: string;
   fileCount: number;
+}
+
+export type AgentNetworkScope = 'github' | 'webUrl' | 'pages' | 'releases';
+
+export interface AgentNetworkPolicy {
+  unrestricted: boolean;
+  github: boolean;
+  webUrl: boolean;
+  pages: boolean;
+  releases: boolean;
+}
+
+export type AgentTaskKind =
+  | 'check_connectivity'
+  | 'inspect_repo'
+  | 'inspect_web_url'
+  | 'build_app'
+  | 'export_target'
+  | 'open_github_pages'
+  | 'open_github_release';
+
+export interface AgentTaskItem {
+  id: string;
+  kind: AgentTaskKind;
+  label: string;
+  target?: ExportTargetId;
+  value?: string;
+}
+
+export interface AgentLogEntry {
+  id: string;
+  time: string;
+  level: 'info' | 'success' | 'blocked' | 'error';
+  text: string;
 }

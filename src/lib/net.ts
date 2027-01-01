@@ -33,3 +33,36 @@ export async function fetchWithRetry(
   }
   throw lastErr;
 }
+
+export async function readJsonSafe<T>(
+  resp: Response,
+  lang: UiLanguage,
+  fallback: string,
+): Promise<T> {
+  const raw = await resp.text();
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    if (!resp.ok) {
+      throw new Error(`${fallback} (HTTP ${resp.status})`);
+    }
+    return {} as T;
+  }
+  try {
+    return JSON.parse(trimmed) as T;
+  } catch {
+    const looksLikeHtml = /^<!doctype\s+html|^<html\b/i.test(trimmed);
+    if (looksLikeHtml) {
+      throw new Error(
+        lang === 'ar'
+          ? `أعاد الخادم صفحة HTML بدلاً من بيانات JSON (HTTP ${resp.status}). غالباً المسار غير موجود في الخادم أو يحتاج التطبيق إلى رابط موقع حي (Web URL) للاتصال بالواجهة الخلفية.`
+          : `The server returned an HTML page instead of JSON (HTTP ${resp.status}). The API route may not exist or the app may need a live Web URL backend.`,
+      );
+    }
+    throw new Error(
+      lang === 'ar'
+        ? `تعذّر قراءة استجابة الخادم بصيغة JSON (HTTP ${resp.status}).`
+        : `Could not parse server response as JSON (HTTP ${resp.status}).`,
+    );
+  }
+}
+

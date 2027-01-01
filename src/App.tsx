@@ -38,7 +38,7 @@ import {
   targetTriple,
 } from './lib/bloodGenerator';
 import { BLOODFORGE_ENGINE_FILES } from './lib/engineSource';
-import { fetchWithRetry, friendlyFetchError } from './lib/net';
+import { fetchWithRetry, friendlyFetchError, readJsonSafe } from './lib/net';
 import { CodeInspector } from './components/CodeInspector';
 import { WindowsPreview } from './components/WindowsPreview';
 import { BuildConsole } from './components/BuildConsole';
@@ -46,8 +46,9 @@ import { ExportsView } from './components/ExportsView';
 import { GitHubReleaseModal } from './components/GitHubReleaseModal';
 import { GitHubPagesModal } from './components/GitHubPagesModal';
 import { HistoryView } from './components/HistoryView';
+import { AgentsView } from './components/AgentsView';
 
-type ActiveView = 'converter' | 'blueprint' | 'engine' | 'history';
+type ActiveView = 'converter' | 'blueprint' | 'agents' | 'engine' | 'history';
 type InspectorTab = 'preview' | 'logs' | 'code';
 
 const HISTORY_STORAGE_KEY = 'bloodforge_history_v1';
@@ -85,6 +86,7 @@ export default function App() {
   const [dragOverZip, setDragOverZip] = useState(false);
 
   const [repoInput, setRepoInput] = useState('https://github.com/excalidraw/excalidraw');
+  const [webUrlInput, setWebUrlInput] = useState('https://excalidraw.com');
   const [inspecting, setInspecting] = useState(false);
   const [inspectError, setInspectError] = useState<string | null>(null);
   const [repo, setRepo] = useState<InspectedRepo | null>(null);
@@ -176,7 +178,11 @@ export default function App() {
           body: JSON.stringify({ repoUrl: target }),
         });
 
-        const payload = (await resp.json()) as InspectedRepo & { error?: string };
+        const payload = await readJsonSafe<InspectedRepo & { error?: string }>(
+          resp,
+          lang,
+          'Could not inspect this repository.',
+        );
         if (!resp.ok) {
           throw new Error(payload.error || 'Could not inspect this repository.');
         }
@@ -215,6 +221,77 @@ export default function App() {
     [repoInput, config?.dialect, stopBuildPolling, lang],
   );
 
+  const handleInspectUrl = useCallback(
+    async (rawTarget?: string) => {
+      const target = (rawTarget ?? webUrlInput).trim();
+      if (!target) return;
+
+      setWebUrlInput(target);
+      setInspecting(true);
+      setInspectError(null);
+      setDownloadError(null);
+
+      try {
+        const resp = await fetchWithRetry('/api/inspect-url', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: target }),
+        });
+
+        const payload = await readJsonSafe<InspectedRepo & { error?: string }>(
+          resp,
+          lang,
+          'Could not load this website URL.',
+        );
+        if (!resp.ok) {
+          throw new Error(payload.error || 'Could not load this website URL.');
+        }
+
+        const nextDialect: BloodDialect = config?.dialect ?? 'anomaly';
+        const nextConfig: DesktopConfig = {
+          ...buildDefaultConfig(payload, nextDialect),
+          appTitle: payload.displayTitle || payload.name,
+          appUrl: payload.homepage || payload.htmlUrl,
+          capabilities: ['.Net', '.Fs', '.Clipboard'],
+        };
+
+        setRepo(payload);
+        setConfig(nextConfig);
+        setSourceMode('url');
+        setActiveFilePath('package.blood');
+        stopBuildPolling();
+        setBuildStage('idle');
+        setBuildLogs([]);
+        setInspectorTab('preview');
+        setActiveView('converter');
+
+        const filesCount = generateProjectFiles(payload, nextConfig).length;
+        setHistory((prev) => {
+          const filtered = prev.filter((item) => item.repo.htmlUrl !== payload.htmlUrl);
+          const entry: HistoryRecord = {
+            id: `${payload.fullName}-${Date.now()}`,
+            repo: payload,
+            config: nextConfig,
+            savedAt: new Date().toISOString(),
+            fileCount: filesCount,
+          };
+          return [entry, ...filtered].slice(0, 16);
+        });
+
+        window.requestAnimationFrame(() => {
+          window.setTimeout(() => {
+            previewSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }, 80);
+        });
+      } catch (err) {
+        setInspectError(friendlyFetchError(err, lang, 'Unable to open this website URL right now.'));
+      } finally {
+        setInspecting(false);
+      }
+    },
+    [webUrlInput, config?.dialect, stopBuildPolling, lang],
+  );
+
   const handleZipUpload = useCallback(
     async (file: File | undefined | null) => {
       if (!file) return;
@@ -242,7 +319,11 @@ export default function App() {
           body: buffer,
         });
 
-        const payload = (await resp.json()) as InspectedRepo & { error?: string };
+        const payload = await readJsonSafe<InspectedRepo & { error?: string }>(
+          resp,
+          lang,
+          'Could not read this ZIP archive.',
+        );
         if (!resp.ok) {
           throw new Error(payload.error || 'Could not read this ZIP archive.');
         }
@@ -412,7 +493,7 @@ export default function App() {
             return;
           }
 
-          const data = (await statusResp.json()) as {
+          const data = await readJsonSafe<{
             status: 'running' | 'ready' | 'failed';
             stage?: BuildStage;
             lastLogId?: number;
@@ -425,9 +506,10 @@ export default function App() {
               previewId: string;
               previewUrl: string;
               fileCount?: number;
+              hasFullStackBackend?: boolean;
             } | null;
             error?: string | null;
-          };
+          }>(statusResp, lang, 'Could not read build status.');
 
           if (buildRunTokenRef.current !== runToken) return;
           consecutiveErrors = 0;
@@ -458,6 +540,7 @@ export default function App() {
                     isStaticRunnable: true,
                     isSourceOnlyVite: false,
                     embeddedFileCount: data.result!.fileCount ?? prev.embeddedFileCount,
+                    hasFullStackBackend: Boolean(data.result!.hasFullStackBackend),
                   }
                 : prev,
             );
@@ -564,12 +647,12 @@ export default function App() {
         );
       }
 
-      const meta = (await prepareResp.json()) as {
+      const meta = await readJsonSafe<{
         downloadId: string;
         fileName: string;
         size: number;
         mimeType: string;
-      };
+      }>(prepareResp, lang, `Export failed for ${target}.`);
       if (!meta.downloadId || !meta.fileName) {
         throw new Error(`Export server returned incomplete metadata for ${target}.`);
       }
@@ -671,6 +754,127 @@ export default function App() {
     }
   }
 
+  async function handleExportSelfDesktop(target: ExportTargetId) {
+    setExportingTarget(target);
+    setExportProgress(null);
+    if (target === 'win-x64-exe' || target === 'win-x64-portable') {
+      setBuildingExe(true);
+    }
+    setDownloadError(null);
+
+    let downloadId: string | null = null;
+    try {
+      const prepareResp = await fetchWithRetry('/api/export/self-prepare', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target }),
+      });
+
+      if (!prepareResp.ok) {
+        const errPayload = await readJsonSafe<{ error?: string }>(
+          prepareResp,
+          lang,
+          `BloodForge self-export failed (${target}).`,
+        ).catch(() => ({ error: undefined }));
+        throw new Error(errPayload.error || `BloodForge self-export failed (HTTP ${prepareResp.status}).`);
+      }
+
+      const meta = await readJsonSafe<{
+        downloadId: string;
+        fileName: string;
+        size: number;
+        mimeType: string;
+      }>(prepareResp, lang, `BloodForge self-export failed (${target}).`);
+      if (!meta.downloadId || !meta.fileName) {
+        throw new Error('Self-export server returned incomplete metadata.');
+      }
+      downloadId = meta.downloadId;
+      const totalBytes = Math.max(0, Number(meta.size) || 0);
+      const mimeType = meta.mimeType || 'application/octet-stream';
+      const CHUNK_SIZE = 8 * 1024 * 1024;
+      const fileUrl = `/api/export/file/${encodeURIComponent(downloadId)}`;
+
+      const parts: BlobPart[] = [];
+      let offset = 0;
+      while (offset < totalBytes) {
+        const end = Math.min(offset + CHUNK_SIZE - 1, totalBytes - 1);
+        let chunkResp: Response | null = null;
+        let lastErr: unknown = null;
+
+        for (let attempt = 0; attempt <= 3; attempt++) {
+          try {
+            const r = await fetch(fileUrl, {
+              cache: 'no-store',
+              headers: { Range: `bytes=${offset}-${end}` },
+            });
+            if (r.ok) {
+              chunkResp = r;
+              break;
+            }
+            if (r.status === 502 || r.status === 503 || r.status === 504 || r.status === 429) {
+              lastErr = new Error(`Download interrupted (HTTP ${r.status}).`);
+            } else {
+              throw new Error(`Failed to download ${meta.fileName} (HTTP ${r.status}).`);
+            }
+          } catch (err) {
+            lastErr = err;
+            if (err instanceof Error && /^Failed to download /i.test(err.message)) {
+              throw err;
+            }
+          }
+          if (attempt < 3) {
+            await new Promise((resolve) => setTimeout(resolve, 600 * (attempt + 1)));
+          }
+        }
+
+        if (!chunkResp) {
+          throw lastErr instanceof Error
+            ? lastErr
+            : new Error(`Failed to download ${meta.fileName}.`);
+        }
+
+        if (chunkResp.status === 200) {
+          parts.length = 0;
+          parts.push(await chunkResp.blob());
+          offset = totalBytes;
+          setExportProgress({ target, percent: 100, loadedBytes: totalBytes, totalBytes });
+          break;
+        }
+
+        const buf = await chunkResp.arrayBuffer();
+        parts.push(buf);
+        offset += buf.byteLength;
+        if (buf.byteLength === 0) {
+          throw new Error(`Download stream ended early for ${meta.fileName}.`);
+        }
+        const percent = Math.min(100, Math.round((offset / totalBytes) * 100));
+        setExportProgress({ target, percent, loadedBytes: offset, totalBytes });
+      }
+
+      const finalBlob = new Blob(parts, { type: mimeType });
+      const url = URL.createObjectURL(finalBlob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = meta.fileName;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      setDownloadError(friendlyFetchError(err, lang, `BloodForge self-export failed for ${target}.`));
+    } finally {
+      if (downloadId) {
+        void fetch(`/api/export/file/${encodeURIComponent(downloadId)}`, {
+          method: 'DELETE',
+          keepalive: true,
+        }).catch(() => {});
+      }
+      setExportingTarget(null);
+      setExportProgress(null);
+      setBuildingExe(false);
+    }
+  }
+
   async function handleBuildExe() {
     if (!repo || !config) return;
     if (config.arch === 'x86') {
@@ -739,6 +943,9 @@ export default function App() {
     });
     if (record.repo.sourceKind === 'zip') {
       setSourceMode('zip');
+    } else if (record.repo.sourceKind === 'url') {
+      setSourceMode('url');
+      setWebUrlInput(record.repo.homepage || record.repo.htmlUrl);
     } else {
       setSourceMode('github');
       setRepoInput(record.repo.htmlUrl);
@@ -755,6 +962,7 @@ export default function App() {
   const navItems: Array<{ id: ActiveView; label: string }> = [
     { id: 'converter', label: t.navConverter },
     { id: 'blueprint', label: t.navBlueprint },
+    { id: 'agents', label: t.navAgents },
     { id: 'engine', label: t.navEngine },
     { id: 'history', label: t.navHistory },
   ];
@@ -843,7 +1051,7 @@ export default function App() {
             ))}
           </div>
 
-          {/* Source Mode Switch: GitHub URL | Upload ZIP */}
+          {/* Source Mode Switch: GitHub | Web URL | Upload ZIP */}
           <div className="inline-flex items-center p-0.5 rounded-md bg-[#ECEFF4] dark:bg-[#181D27] border border-[#E2E6EC] dark:border-[#262E3D] shrink-0 self-start lg:self-auto">
             <button
               type="button"
@@ -855,6 +1063,18 @@ export default function App() {
               }`}
             >
               {t.modeUrl}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSourceMode('url')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-sm transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
+                sourceMode === 'url'
+                  ? 'bg-white dark:bg-[#232A3A] text-[#111827] dark:text-[#F8FAFC] shadow-2xs'
+                  : 'text-[#4B5563] dark:text-[#9CA3AF] hover:text-[#111827] dark:hover:text-[#F1F3F7]'
+              }`}
+            >
+              <Globe className="w-3 h-3" />
+              {t.modeWebUrl}
             </button>
             <button
               type="button"
@@ -897,6 +1117,35 @@ export default function App() {
               >
                 {inspecting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                 {inspecting ? t.inspecting : t.inspect}
+              </button>
+            </form>
+          ) : sourceMode === 'url' ? (
+            <form
+              className="flex-1 flex items-center gap-2 min-w-0"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleInspectUrl();
+              }}
+            >
+              <div className="relative flex-1 min-w-0">
+                <Globe className="w-4 h-4 text-[#9CA3AF] absolute start-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={webUrlInput}
+                  onChange={(e) => setWebUrlInput(e.target.value)}
+                  placeholder={t.webUrlPlaceholder}
+                  aria-label="Online web app URL"
+                  className="w-full h-10 ps-9 pe-3 rounded-md bg-white dark:bg-[#131720] border border-[#D7DCE5] dark:border-[#2A3140] text-sm font-mono text-[#111827] dark:text-[#F1F3F7] placeholder:text-[#9CA3AF] focus:outline-none focus:border-[#9F1239] dark:focus:border-[#FB7185] transition-colors"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={inspecting || !webUrlInput.trim()}
+                className="h-10 px-4 rounded-md bg-[#9F1239] text-white text-xs font-semibold hover:bg-[#881337] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5"
+              >
+                {inspecting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Globe className="w-3.5 h-3.5" />}
+                {inspecting ? t.convertingWebUrl : t.convertDesktopBtn}
               </button>
             </form>
           ) : (
@@ -1017,18 +1266,37 @@ export default function App() {
 
         {/* Example quick links */}
         <div className="max-w-[1440px] mx-auto px-5 md:px-8 pb-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#6B7280] dark:text-[#8690A0]">
-          <span>{t.examplesLabel}:</span>
-          {EXAMPLE_REPOS.map((slug) => (
-            <button
-              key={slug}
-              type="button"
-              dir="ltr"
-              onClick={() => void handleInspect(slug)}
-              className="font-mono hover:text-[#9F1239] dark:hover:text-[#FB7185] underline-offset-4 hover:underline transition-colors"
-            >
-              {slug}
-            </button>
-          ))}
+          {sourceMode === 'url' ? (
+            <>
+              <span>{t.webUrlExamples}:</span>
+              {['https://excalidraw.com', 'https://www.photopea.com', 'https://tldraw.com'].map((url) => (
+                <button
+                  key={url}
+                  type="button"
+                  dir="ltr"
+                  onClick={() => void handleInspectUrl(url)}
+                  className="font-mono hover:text-[#9F1239] dark:hover:text-[#FB7185] underline-offset-4 hover:underline transition-colors"
+                >
+                  {url.replace(/^https?:\/\/(www\.)?/, '')}
+                </button>
+              ))}
+            </>
+          ) : (
+            <>
+              <span>{t.examplesLabel}:</span>
+              {EXAMPLE_REPOS.map((slug) => (
+                <button
+                  key={slug}
+                  type="button"
+                  dir="ltr"
+                  onClick={() => void handleInspect(slug)}
+                  className="font-mono hover:text-[#9F1239] dark:hover:text-[#FB7185] underline-offset-4 hover:underline transition-colors"
+                >
+                  {slug}
+                </button>
+              ))}
+            </>
+          )}
         </div>
       </div>
 
@@ -1131,6 +1399,7 @@ export default function App() {
             exportingTarget={exportingTarget}
             exportProgress={exportProgress}
             onExport={(target) => void handleExportTarget(target)}
+            onExportSelfDesktop={(target) => void handleExportSelfDesktop(target)}
             onStartBuild={() => void handleBuildApp()}
             buildingApp={
               buildStage === 'extracting' ||
@@ -1138,6 +1407,24 @@ export default function App() {
               buildStage === 'building' ||
               buildStage === 'packaging'
             }
+          />
+        )}
+
+        {/* In-App Agents & Tasks View */}
+        {activeView === 'agents' && (
+          <AgentsView
+            repo={repo}
+            config={config}
+            lang={lang}
+            onInspectRepo={(target) => handleInspect(target)}
+            onInspectWebUrl={(target) => handleInspectUrl(target)}
+            onBuildApp={() => handleBuildApp()}
+            onExportTarget={(target) => handleExportTarget(target)}
+            onOpenGitHubPages={() => setHubModalOpen(true)}
+            onOpenGitHubRelease={() => {
+              setReleaseModalMode('built');
+              setReleaseModalOpen(true);
+            }}
           />
         )}
 
@@ -1187,6 +1474,8 @@ export default function App() {
                     <span>
                       {t.zipSourceLabel} · {repo.sizeKb} KB
                     </span>
+                  ) : repo.sourceKind === 'url' ? (
+                    <span>{t.webAppSourceLabel}</span>
                   ) : (
                     <>
                       <span>
@@ -1248,34 +1537,46 @@ export default function App() {
                 </p>
 
                 <div className="space-y-2 pt-1">
-                  <button
-                    type="button"
-                    disabled={
-                      buildStage === 'extracting' ||
+                  {repo.sourceKind === 'url' ? (
+                    <a
+                      href={config.appUrl || repo.htmlUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="w-full h-9 px-3 rounded-md bg-[#111827] dark:bg-[#F1F3F7] text-white dark:text-[#0D1016] text-xs font-semibold hover:bg-[#1F2937] dark:hover:bg-white transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      {t.webAppOpenStandalone}
+                    </a>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={
+                        buildStage === 'extracting' ||
+                        buildStage === 'installing' ||
+                        buildStage === 'building' ||
+                        buildStage === 'packaging'
+                      }
+                      onClick={() => void handleBuildApp()}
+                      className="w-full h-9 px-3 rounded-md bg-[#111827] dark:bg-[#F1F3F7] text-white dark:text-[#0D1016] text-xs font-semibold hover:bg-[#1F2937] dark:hover:bg-white disabled:opacity-50 transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+                    >
+                      {buildStage === 'extracting' ||
+                      buildStage === 'installing' ||
+                      buildStage === 'building' ||
+                      buildStage === 'packaging' ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Play className="w-3.5 h-3.5" />
+                      )}
+                      {buildStage === 'extracting' ||
                       buildStage === 'installing' ||
                       buildStage === 'building' ||
                       buildStage === 'packaging'
-                    }
-                    onClick={() => void handleBuildApp()}
-                    className="w-full h-9 px-3 rounded-md bg-[#111827] dark:bg-[#F1F3F7] text-white dark:text-[#0D1016] text-xs font-semibold hover:bg-[#1F2937] dark:hover:bg-white disabled:opacity-50 transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
-                  >
-                    {buildStage === 'extracting' ||
-                    buildStage === 'installing' ||
-                    buildStage === 'building' ||
-                    buildStage === 'packaging' ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Play className="w-3.5 h-3.5" />
-                    )}
-                    {buildStage === 'extracting' ||
-                    buildStage === 'installing' ||
-                    buildStage === 'building' ||
-                    buildStage === 'packaging'
-                      ? t.buildingApp
-                      : repo.previewUrl
-                        ? t.rebuildAppBtn
-                        : t.buildAppBtn}
-                  </button>
+                        ? t.buildingApp
+                        : repo.previewUrl
+                          ? t.rebuildAppBtn
+                          : t.buildAppBtn}
+                    </button>
+                  )}
 
                   <div className="grid grid-cols-2 gap-2">
                     <button

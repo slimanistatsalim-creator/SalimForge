@@ -81,10 +81,16 @@ export function WindowsPreview({
   const [landscape, setLandscape] = useState(false);
   const [localUrlDraft, setLocalUrlDraft] = useState('');
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [webIconError, setWebIconError] = useState(false);
 
   const safeAppUrl = validateSafeUrl(config.appUrl);
+  const safeWebIconUrl = repo.webIconUrl ? validateSafeUrl(repo.webIconUrl) : null;
   const hasEmbeddedPreview = Boolean(repo.previewUrl);
   const liveSrc = hasEmbeddedPreview ? repo.previewUrl! : safeAppUrl;
+
+  useEffect(() => {
+    setWebIconError(false);
+  }, [repo.webIconUrl]);
 
   useEffect(() => {
     if (repo.previewUrl) {
@@ -118,7 +124,71 @@ export function WindowsPreview({
         />
       )}
 
-      {subTab === 'app' && !hasEmbeddedPreview && safeAppUrl && (
+      {subTab === 'app' && !hasEmbeddedPreview && safeAppUrl && repo.iframeAllowed === false && (
+        <div className={`flex-1 overflow-auto ${compact ? 'p-5' : 'p-6 md:p-8'} flex flex-col items-center justify-center text-center`}>
+          <div className="max-w-lg w-full space-y-4">
+            <div className="flex justify-center">
+              {safeWebIconUrl && !webIconError ? (
+                <img
+                  src={safeWebIconUrl}
+                  alt={config.appTitle}
+                  referrerPolicy="no-referrer"
+                  onError={() => setWebIconError(true)}
+                  className="w-14 h-14 rounded-xl object-contain bg-[#F3F4F6] dark:bg-[#1E2534] p-2 border border-[#E2E6EC] dark:border-[#2A3140]"
+                />
+              ) : (
+                <div className="w-14 h-14 rounded-xl bg-[#9F1239] text-white flex items-center justify-center">
+                  <Globe className="w-7 h-7" />
+                </div>
+              )}
+            </div>
+
+            <div>
+              <h3 className={`font-display ${compact ? 'text-lg' : 'text-xl'} font-semibold text-[#111827] dark:text-[#F8FAFC]`}>
+                {config.appTitle}
+              </h3>
+              <p className="text-xs font-mono text-[#6B7280] dark:text-[#8690A0] mt-1 truncate" dir="ltr">
+                {safeAppUrl}
+              </p>
+              <p className="text-xs font-semibold text-[#1D4ED8] dark:text-[#93C5FD] mt-2">
+                {t.webAppIframeBlockedTitle}
+              </p>
+              <p className="text-xs text-[#4B5563] dark:text-[#A3ADBD] mt-1.5 leading-relaxed">
+                {t.webAppIframeBlockedBody}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
+              {canDirectCompile && (
+                <button
+                  type="button"
+                  disabled={buildingExe}
+                  onClick={onBuildExe}
+                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-md bg-[#9F1239] text-white hover:bg-[#881337] disabled:opacity-50 transition-colors whitespace-nowrap"
+                >
+                  {buildingExe ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5" />
+                  )}
+                  {buildingExe ? t.buildingExe : t.buildExeBtn}
+                </button>
+              )}
+              <a
+                href={safeAppUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-md border border-[#D7DCE5] dark:border-[#2A3140] bg-white dark:bg-[#131720] text-[#111827] dark:text-[#F1F3F7] hover:bg-[#F3F4F6] dark:hover:bg-[#1E2534] transition-colors whitespace-nowrap"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                {t.webAppOpenStandalone}
+              </a>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {subTab === 'app' && !hasEmbeddedPreview && safeAppUrl && repo.iframeAllowed !== false && (
         <iframe
           key={`${safeAppUrl}#${reloadNonce}`}
           title={`${config.appTitle} live preview`}

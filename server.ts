@@ -3,6 +3,8 @@ import path from 'path';
 import fs from 'fs';
 import os from 'os';
 import crypto from 'crypto';
+import dns from 'dns/promises';
+import net from 'net';
 import zlib from 'zlib';
 import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
@@ -268,6 +270,8 @@ interface PreviewSession {
   isSourceOnlyVite: boolean;
   files: Map<string, Buffer>;
   cachedHtml?: Map<string, { raw: Buffer; gzip: Buffer }>;
+  serverBundle?: Buffer;
+  serverEntry?: string;
 }
 
 const previewSessions = new Map<string, PreviewSession>();
@@ -636,6 +640,84 @@ function isSafeHttpUrl(raw: unknown): string | null {
   }
 }
 
+const FULLSTACK_EXTERNAL_FLAGS = [
+  '--external=vite',
+  '--external=esbuild',
+  '--external=lightningcss',
+  '--external=@tailwindcss/vite',
+  '--external=@vitejs/plugin-react',
+  '--external=tsx',
+];
+
+async function tryBundleRepoServer(
+  rootDir: string,
+  pushLog?: (level: 'info' | 'stdout' | 'stderr' | 'success' | 'error', text: string) => void,
+): Promise<{ entry: string; bundle: Buffer } | null> {
+  const candidates = [
+    'server.ts',
+    'server.js',
+    'server.mjs',
+    'server/index.ts',
+    'server/index.js',
+    'src/server.ts',
+    'src/server.js',
+    'backend/server.ts',
+    'backend/server.js',
+  ];
+  const rootResolved = path.resolve(rootDir) + path.sep;
+  let chosenEntry: string | null = null;
+  for (const rel of candidates) {
+    const abs = path.resolve(rootDir, rel);
+    if (!abs.startsWith(rootResolved) || !fs.existsSync(abs)) continue;
+    try {
+      const stat = fs.statSync(abs);
+      if (!stat.isFile() || stat.size > 2 * 1024 * 1024) continue;
+      const src = fs.readFileSync(abs, 'utf-8');
+      if (/\b(express\s*\(|createServer\s*\(|Bun\.serve\s*\(|app\.listen\s*\(|server\.listen\s*\(|fastify\s*\(|new\s+Hono\s*\()/.test(src)) {
+        chosenEntry = rel;
+        break;
+      }
+    } catch {
+      // skip unreadable candidate
+    }
+  }
+  if (!chosenEntry) return null;
+
+  const outFile = path.join(rootDir, '.bf_server_bundle.js');
+  try {
+    pushLog?.('info', `Detected full-stack server entrypoint (${chosenEntry}). Bundling backend for standalone desktop apps...`);
+    await execFileAsync(
+      'bun',
+      [
+        'build',
+        chosenEntry,
+        '--target=bun',
+        '--define',
+        'process.env.NODE_ENV="production"',
+        ...FULLSTACK_EXTERNAL_FLAGS,
+        '--outfile',
+        outFile,
+      ],
+      { cwd: rootDir, timeout: 60000 },
+    );
+    if (!fs.existsSync(outFile)) return null;
+    const stat = fs.statSync(outFile);
+    if (stat.size <= 0 || stat.size > 16 * 1024 * 1024) {
+      pushLog?.('info', `Skipping embedded backend (${(stat.size / (1024 * 1024)).toFixed(1)} MB exceeds 16 MB limit).`);
+      return null;
+    }
+    const bundle = fs.readFileSync(outFile);
+    pushLog?.('success', `Full-stack backend bundled (${chosenEntry}, ${(bundle.length / 1024).toFixed(0)} KB). Desktop exports will run API routes locally.`);
+    return { entry: chosenEntry, bundle };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.slice(0, 160) : 'bundle failed';
+    pushLog?.('info', `Could not embed backend server (${chosenEntry}): ${msg}. Continuing with static frontend bundle.`);
+    return null;
+  } finally {
+    fs.promises.rm(outFile, { force: true }).catch(() => {});
+  }
+}
+
 function buildWindowsLauncherCode(opts: {
   appTitle: string;
   packageName: string;
@@ -645,7 +727,9 @@ function buildWindowsLauncherCode(opts: {
   appUrl: string | null;
   repoUrl: string;
   hasEmbeddedAssets: boolean;
+  hasServerBundle?: boolean;
 }): string {
+  const hasServerBundle = Boolean(opts.hasServerBundle);
   const cfgJson = JSON.stringify({
     appTitle: opts.appTitle,
     packageName: opts.packageName,
@@ -655,18 +739,27 @@ function buildWindowsLauncherCode(opts: {
     appUrl: opts.appUrl,
     repoUrl: opts.repoUrl,
     hasEmbeddedAssets: opts.hasEmbeddedAssets,
+    hasServerBundle,
   });
 
   const assetsImport = opts.hasEmbeddedAssets
     ? `import EMBEDDED_ASSETS from "./embedded_assets.json";`
     : `const EMBEDDED_ASSETS: Record<string, { mime: string; b64: string }> = {};`;
 
-  return `// Compiled by BloodForge into a native Windows 64-bit desktop executable
-import { existsSync, mkdirSync } from "node:fs";
+  return `// Compiled by BloodForge into a native desktop executable
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 ${assetsImport}
 
 const CONFIG = ${cfgJson};
+
+function writeLog(dataDir: string, msg: string) {
+  try {
+    writeFileSync(path.join(dataDir, "launcher.log"), \`[\${new Date().toISOString()}] \${msg}\\n\`, { flag: "a" });
+  } catch {}
+}
 
 function resolveDataDir(): string {
   if (CONFIG.portable) {
@@ -677,21 +770,33 @@ function resolveDataDir(): string {
       return localData;
     } catch {}
   }
-  const appData = process.env.LOCALAPPDATA || process.env.APPDATA || ".";
-  const dir = path.join(appData, CONFIG.packageName);
-  try {
-    mkdirSync(dir, { recursive: true });
-  } catch {}
-  return dir;
+  const candidates = [
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, CONFIG.packageName) : "",
+    process.env.APPDATA ? path.join(process.env.APPDATA, CONFIG.packageName) : "",
+    path.join(os.tmpdir(), CONFIG.packageName),
+    path.join(".", CONFIG.packageName),
+  ].filter(Boolean);
+  for (const dir of candidates) {
+    try {
+      mkdirSync(dir, { recursive: true });
+      return dir;
+    } catch {}
+  }
+  return os.tmpdir();
 }
 
 function findAppBrowser(): string | null {
+  const localAppData = process.env.LOCALAPPDATA || "";
   const candidates = [
     "C:\\\\Program Files (x86)\\\\Microsoft\\\\Edge\\\\Application\\\\msedge.exe",
     "C:\\\\Program Files\\\\Microsoft\\\\Edge\\\\Application\\\\msedge.exe",
     "C:\\\\Program Files\\\\Google\\\\Chrome\\\\Application\\\\chrome.exe",
     "C:\\\\Program Files (x86)\\\\Google\\\\Chrome\\\\Application\\\\chrome.exe",
-  ];
+    localAppData ? path.join(localAppData, "Google\\\\Chrome\\\\Application\\\\chrome.exe") : "",
+    localAppData ? path.join(localAppData, "Microsoft\\\\Edge\\\\Application\\\\msedge.exe") : "",
+    "C:\\\\Program Files\\\\BraveSoftware\\\\Brave-Browser\\\\Application\\\\brave.exe",
+    localAppData ? path.join(localAppData, "BraveSoftware\\\\Brave-Browser\\\\Application\\\\brave.exe") : "",
+  ].filter(Boolean);
   for (const bin of candidates) {
     if (existsSync(bin)) return bin;
   }
@@ -724,11 +829,207 @@ function fallbackHtml(): string {
 </html>\`;
 }
 
+async function resolveFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 3000;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function extractEmbeddedAssets(distDir: string) {
+  const resolvedRoot = path.resolve(distDir) + path.sep;
+  const rootCmp = process.platform === "win32" ? resolvedRoot.toLowerCase() : resolvedRoot;
+  for (const [rawRel, entry] of Object.entries(EMBEDDED_ASSETS)) {
+    const cleanRel = rawRel.replace(/\\\\/g, "/").replace(/^\\/+/, "");
+    if (!cleanRel || cleanRel.split("/").includes("..")) continue;
+    const outPath = path.resolve(distDir, cleanRel);
+    const outCmp = process.platform === "win32" ? outPath.toLowerCase() : outPath;
+    if (!outCmp.startsWith(rootCmp)) continue;
+    try {
+      mkdirSync(path.dirname(outPath), { recursive: true });
+      writeFileSync(outPath, Buffer.from(entry.b64, "base64"));
+    } catch {}
+  }
+}
+
+function errorHtml(title: string, detail: string): string {
+  const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  return \`<!doctype html>
+<html lang="en">
+<head><meta charset="UTF-8" /><title>\${esc(title)}</title>
+<style>body{margin:0;font-family:"Segoe UI",system-ui,sans-serif;background:#f6f7f9;color:#111827;display:grid;place-items:center;min-height:100vh}.card{max-width:560px;background:#fff;border:1px solid #e2e6ec;border-radius:10px;padding:28px 32px}h1{margin:0 0 8px;font-size:18px}pre{background:#f3f4f6;padding:12px;border-radius:6px;font-size:12px;overflow:auto;white-space:pre-wrap;color:#991b1b}</style>
+</head><body><div class="card"><h1>\${esc(title)}</h1><pre>\${esc(detail)}</pre></div></body></html>\`;
+}
+
+async function waitForServerReady(baseUrl: string, timeoutMs = 20000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const r = await fetch(baseUrl + "api/health", { cache: "no-store" });
+      if (r.status >= 200 && r.status < 500) return true;
+    } catch {}
+    try {
+      const r = await fetch(baseUrl, { cache: "no-store" });
+      if (r.status >= 200 && r.status < 500) return true;
+    } catch {}
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  return false;
+}
+
 async function main() {
   let targetUrl = CONFIG.appUrl;
   let server: ReturnType<typeof Bun.serve> | null = null;
+  const dataDir = resolveDataDir();
+  const profileDir = path.join(dataDir, "profile");
+  try {
+    mkdirSync(profileDir, { recursive: true });
+  } catch {}
 
-  if (!targetUrl || CONFIG.hasEmbeddedAssets) {
+  if (CONFIG.hasServerBundle) {
+    const distDir = path.join(dataDir, "dist");
+    try {
+      mkdirSync(distDir, { recursive: true });
+    } catch {}
+    if (CONFIG.hasEmbeddedAssets) {
+      (globalThis as Record<string, unknown>).__BF_EMBEDDED_ASSETS__ = EMBEDDED_ASSETS;
+      extractEmbeddedAssets(distDir);
+    }
+    const apiPort = await resolveFreePort();
+    process.env.NODE_ENV = "production";
+    process.env.PORT = String(apiPort);
+    process.env.HOST = "127.0.0.1";
+    process.env.BF_HOST = "127.0.0.1";
+    process.env.BF_DIST_DIR = distDir;
+    try {
+      process.chdir(dataDir);
+    } catch {}
+
+    let startupError: string | null = null;
+    try {
+      ${hasServerBundle ? `await import("./server_bundle.js");` : ``}
+    } catch (err) {
+      startupError = err instanceof Error ? err.stack || err.message : String(err);
+      writeLog(dataDir, "Server import failed: " + startupError);
+    }
+
+    const apiOrigin = \`http://127.0.0.1:\${apiPort}\`;
+    const ready = startupError ? false : await waitForServerReady(apiOrigin + "/", 20000);
+    if (!ready) {
+      const msg = startupError || "Embedded server did not respond on 127.0.0.1:" + apiPort + " within 20 seconds.";
+      writeLog(dataDir, "Fallback error server: " + msg);
+      if (!CONFIG.hasEmbeddedAssets) {
+        server = Bun.serve({
+          hostname: "127.0.0.1",
+          port: 0,
+          fetch() {
+            return new Response(errorHtml(CONFIG.appTitle + " Startup Error", msg), {
+              headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+            });
+          },
+        });
+        targetUrl = \`http://127.0.0.1:\${server.port}/\`;
+      }
+    }
+
+    if (!server) {
+      // Front-door Bun.serve serves embedded frontend assets directly from RAM
+      // (zero Windows ENOENT/sendFile errors even for third-party Express repos)
+      // and reverse-proxies /api/*, /preview/*, non-GET, and backend routes to Express.
+      server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(req) {
+          const url = new URL(req.url);
+          let reqPath = "";
+          try {
+            reqPath = decodeURIComponent(url.pathname)
+              .replace(/\\\\/g, "/")
+              .replace(/^(\\.\\/)+/, "")
+              .replace(/^\\/+/, "")
+              .replace(/\\/{2,}/g, "/");
+          } catch {
+            return new Response("Bad Request", { status: 400 });
+          }
+          if (reqPath.split("/").includes("..")) {
+            return new Response("Bad Request", { status: 400 });
+          }
+
+          const method = (req.method || "GET").toUpperCase();
+          const accept = (req.headers.get("accept") || "").toLowerCase();
+          const secFetchDest = (req.headers.get("sec-fetch-dest") || "").toLowerCase();
+          const isGetOrHead = method === "GET" || method === "HEAD";
+          const isBackendPath = /^(api|preview|trpc|graphql|socket\\.io|oauth|_next\\/data)(\\/|$)/i.test(reqPath);
+          const wantsHtml = secFetchDest === "document" || (accept.includes("text/html") && !accept.includes("application/json"));
+
+          const proxyToBackend = async (): Promise<Response> => {
+            if (!ready) {
+              return new Response(
+                JSON.stringify({ error: startupError || "Local backend server failed to start." }),
+                { status: 503, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" } },
+              );
+            }
+            try {
+              const proxyHeaders = new Headers(req.headers);
+              proxyHeaders.delete("host");
+              proxyHeaders.delete("connection");
+              const upstream = await fetch(apiOrigin + url.pathname + url.search, {
+                method,
+                headers: proxyHeaders,
+                body: isGetOrHead ? undefined : req.body,
+                redirect: "manual",
+              });
+              const outHeaders = new Headers(upstream.headers);
+              if (outHeaders.has("content-encoding")) {
+                outHeaders.delete("content-encoding");
+                outHeaders.delete("content-length");
+              }
+              return new Response(method === "HEAD" ? null : upstream.body, {
+                status: upstream.status,
+                headers: outHeaders,
+              });
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : "Backend proxy error.";
+              return new Response(
+                JSON.stringify({ error: msg }),
+                { status: 502, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" } },
+              );
+            }
+          };
+
+          if (isBackendPath || !isGetOrHead) {
+            return proxyToBackend();
+          }
+
+          if (CONFIG.hasEmbeddedAssets) {
+            const assetKey = !reqPath || reqPath.endsWith("/") ? reqPath + "index.html" : reqPath;
+            const hit = EMBEDDED_ASSETS[assetKey];
+            if (hit) {
+              const bytes = Buffer.from(hit.b64, "base64");
+              return new Response(method === "HEAD" ? null : bytes, {
+                headers: { "Content-Type": hit.mime, "Cache-Control": "no-store" },
+              });
+            }
+            if (!assetKey.includes(".") && wantsHtml && EMBEDDED_ASSETS["index.html"]) {
+              const indexHit = EMBEDDED_ASSETS["index.html"];
+              const bytes = Buffer.from(indexHit.b64, "base64");
+              return new Response(method === "HEAD" ? null : bytes, {
+                headers: { "Content-Type": indexHit.mime, "Cache-Control": "no-store" },
+              });
+            }
+          }
+
+          return proxyToBackend();
+        },
+      });
+      targetUrl = \`http://127.0.0.1:\${server.port}/\`;
+    }
+  } else if (!targetUrl || CONFIG.hasEmbeddedAssets) {
     server = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
@@ -736,19 +1037,54 @@ async function main() {
         const url = new URL(req.url);
         let reqPath = "";
         try {
-          reqPath = decodeURIComponent(url.pathname).replace(/^\\/+/, "");
+          reqPath = decodeURIComponent(url.pathname)
+            .replace(/\\\\/g, "/")
+            .replace(/^(\\.\\/)+/, "")
+            .replace(/^\\/+/, "")
+            .replace(/\\/{2,}/g, "/");
         } catch {
+          return new Response("Bad Request", { status: 400 });
+        }
+        if (reqPath.split("/").includes("..")) {
           return new Response("Bad Request", { status: 400 });
         }
         if (!reqPath || reqPath.endsWith("/")) reqPath += "index.html";
 
+        const method = (req.method || "GET").toUpperCase();
+        const accept = (req.headers.get("accept") || "").toLowerCase();
+        const secFetchDest = (req.headers.get("sec-fetch-dest") || "").toLowerCase();
+        const isGetOrHead = method === "GET" || method === "HEAD";
+        const isApiPath = /^(api|trpc|graphql|socket\\.io|oauth|_next\\/data)(\\/|$)/i.test(reqPath);
+        const wantsHtml = secFetchDest === "document" || (accept.includes("text/html") && !accept.includes("application/json"));
+        const wantsJson = isApiPath || !isGetOrHead || accept.includes("application/json") || reqPath.toLowerCase().endsWith(".json") || secFetchDest === "empty";
+
         if (CONFIG.hasEmbeddedAssets) {
-          const hit = EMBEDDED_ASSETS[reqPath] || (!reqPath.includes(".") ? EMBEDDED_ASSETS["index.html"] : undefined);
+          const hit = EMBEDDED_ASSETS[reqPath];
           if (hit) {
             const bytes = Buffer.from(hit.b64, "base64");
-            return new Response(bytes, {
+            return new Response(method === "HEAD" ? null : bytes, {
               headers: { "Content-Type": hit.mime, "Cache-Control": "no-store" },
             });
+          }
+          if (isGetOrHead && !isApiPath && !reqPath.includes(".") && wantsHtml && EMBEDDED_ASSETS["index.html"]) {
+            const indexHit = EMBEDDED_ASSETS["index.html"];
+            const bytes = Buffer.from(indexHit.b64, "base64");
+            return new Response(method === "HEAD" ? null : bytes, {
+              headers: { "Content-Type": indexHit.mime, "Cache-Control": "no-store" },
+            });
+          }
+          if (wantsJson) {
+            return new Response(
+              JSON.stringify({
+                error: "This API endpoint is not included in the standalone static desktop bundle.",
+                path: url.pathname,
+                status: 404,
+              }),
+              {
+                status: 404,
+                headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" },
+              },
+            );
           }
           return new Response("Not Found", { status: 404 });
         }
@@ -762,7 +1098,6 @@ async function main() {
   }
 
   const browser = findAppBrowser();
-  const dataDir = resolveDataDir();
 
   if (process.platform === "win32" && browser) {
     const proc = Bun.spawn(
@@ -771,42 +1106,105 @@ async function main() {
         \`--app=\${targetUrl}\`,
         \`--window-size=\${CONFIG.width},\${CONFIG.height}\`,
         "--new-window",
-        \`--user-data-dir=\${dataDir}\`,
+        \`--user-data-dir=\${profileDir}\`,
         "--no-first-run",
         "--no-default-browser-check",
       ],
       { stdout: "ignore", stderr: "ignore" }
     );
+    const launchedAt = Date.now();
     await proc.exited;
+    // On Windows, Edge/Chrome Startup Boost or an existing browser instance can accept
+    // the --app window and exit this stub process immediately. Keep the local server alive
+    // so 127.0.0.1 does not return ERR_CONNECTION_REFUSED.
+    if ((server || CONFIG.hasServerBundle) && Date.now() - launchedAt < 6000) {
+      await new Promise((resolve) => setTimeout(resolve, 24 * 60 * 60 * 1000));
+    }
+  } else if (process.platform === "win32") {
+    Bun.spawn(["cmd", "/c", "start", "", targetUrl], { stdout: "ignore", stderr: "ignore" });
+    if (server || CONFIG.hasServerBundle) {
+      await new Promise((resolve) => setTimeout(resolve, 24 * 60 * 60 * 1000));
+    }
   } else if (process.platform === "darwin") {
-    const proc = Bun.spawn(["open", targetUrl], { stdout: "ignore", stderr: "ignore" });
-    await proc.exited;
-    if (server) {
-      await new Promise((resolve) => setTimeout(resolve, 60 * 60 * 1000));
+    const macBrowsers = [
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+      "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+      "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    ];
+    let launched = false;
+    let keepAlive = false;
+    for (const bin of macBrowsers) {
+      if (existsSync(bin)) {
+        const launchedAt = Date.now();
+        const proc = Bun.spawn(
+          [
+            bin,
+            \`--app=\${targetUrl}\`,
+            \`--window-size=\${CONFIG.width},\${CONFIG.height}\`,
+            "--new-window",
+            \`--user-data-dir=\${profileDir}\`,
+            "--no-first-run",
+            "--no-default-browser-check",
+          ],
+          { stdout: "ignore", stderr: "ignore" }
+        );
+        launched = true;
+        await proc.exited;
+        if (Date.now() - launchedAt < 6000) keepAlive = true;
+        break;
+      }
+    }
+    if (!launched) {
+      const proc = Bun.spawn(["open", targetUrl], { stdout: "ignore", stderr: "ignore" });
+      await proc.exited;
+      keepAlive = true;
+    }
+    if (keepAlive && (server || CONFIG.hasServerBundle)) {
+      await new Promise((resolve) => setTimeout(resolve, 24 * 60 * 60 * 1000));
     }
   } else if (process.platform === "linux") {
-    const candidates = ["google-chrome", "chromium", "chromium-browser", "xdg-open"];
+    const candidates = ["google-chrome", "microsoft-edge", "brave-browser", "chromium", "chromium-browser", "xdg-open"];
     let launched = false;
+    let keepAlive = false;
     for (const cmd of candidates) {
       try {
-        const args = cmd === "xdg-open" ? [targetUrl] : [\`--app=\${targetUrl}\`, \`--window-size=\${CONFIG.width},\${CONFIG.height}\`];
+        const args =
+          cmd === "xdg-open"
+            ? [targetUrl]
+            : [
+                \`--app=\${targetUrl}\`,
+                \`--window-size=\${CONFIG.width},\${CONFIG.height}\`,
+                "--new-window",
+                \`--class=\${CONFIG.packageName}\`,
+                \`--user-data-dir=\${profileDir}\`,
+                "--no-first-run",
+                "--no-default-browser-check",
+              ];
+        const launchedAt = Date.now();
         const proc = Bun.spawn([cmd, ...args], { stdout: "ignore", stderr: "ignore" });
         launched = true;
-        if (cmd !== "xdg-open") await proc.exited;
+        if (cmd === "xdg-open") {
+          keepAlive = true;
+        } else {
+          await proc.exited;
+          if (Date.now() - launchedAt < 6000) keepAlive = true;
+        }
         break;
       } catch {}
     }
-    if (!launched || server) {
-      await new Promise((resolve) => setTimeout(resolve, 60 * 60 * 1000));
+    if (!launched || keepAlive) {
+      await new Promise((resolve) => setTimeout(resolve, 24 * 60 * 60 * 1000));
     }
   } else {
     Bun.spawn(["cmd", "/c", "start", "", targetUrl], { stdout: "ignore", stderr: "ignore" });
-    if (server) {
-      await new Promise((resolve) => setTimeout(resolve, 60 * 60 * 1000));
+    if (server || CONFIG.hasServerBundle) {
+      await new Promise((resolve) => setTimeout(resolve, 24 * 60 * 60 * 1000));
     }
   }
 
   if (server) server.stop(true);
+  if (CONFIG.hasServerBundle) process.exit(0);
 }
 
 main().catch(() => process.exit(1));
@@ -1200,12 +1598,25 @@ app.get('/preview/:sessionId/*', (req: Request, res: Response) => {
   let fileBuf = session.files.get(cleanRel);
   let servedPath = cleanRel;
 
-  if (!fileBuf && !path.extname(cleanRel)) {
+  const acceptHeader = String(req.headers.accept || '').toLowerCase();
+  const secFetchDest = String(req.headers['sec-fetch-dest'] || '').toLowerCase();
+  const isApiPath = /^(api|trpc|graphql|socket\.io|oauth|_next\/data)(\/|$)/i.test(cleanRel);
+  const wantsHtml = secFetchDest === 'document' || (acceptHeader.includes('text/html') && !acceptHeader.includes('application/json'));
+  const wantsJson = isApiPath || acceptHeader.includes('application/json') || cleanRel.toLowerCase().endsWith('.json') || secFetchDest === 'empty';
+
+  if (!fileBuf && !isApiPath && !path.extname(cleanRel) && wantsHtml) {
     fileBuf = session.files.get('index.html');
     servedPath = 'index.html';
   }
 
   if (!fileBuf) {
+    if (wantsJson) {
+      res.status(404).json({
+        error: 'This API endpoint is not included in the static preview bundle.',
+        path: `/${cleanRel}`,
+      });
+      return;
+    }
     res.status(404).send('Asset not found in preview bundle.');
     return;
   }
@@ -1220,7 +1631,7 @@ app.get('/preview/:sessionId/*', (req: Request, res: Response) => {
   if (isHtml) {
     res.setHeader(
       'Content-Security-Policy',
-      "sandbox allow-scripts allow-forms allow-downloads allow-popups; default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob: https: http:; script-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob: https: http:; style-src 'self' 'unsafe-inline' data: https: http:; img-src 'self' data: blob: https: http:; font-src 'self' data: blob: https: http:; worker-src 'self' blob: data:; connect-src 'self' data: blob: https: http: wss: ws:; media-src 'self' data: blob: https: http:;",
+      "sandbox allow-scripts allow-forms allow-downloads allow-popups; default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob: https: http:; script-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob: https: http:; style-src 'self' 'unsafe-inline' data: https: http:; img-src 'self' data: blob: https: http:; font-src 'self' data: blob: https: http:; worker-src 'self' blob: data:; connect-src 'self' data: blob: https: http: wss: ws:; media-src 'self' data: blob: https: http:; frame-src 'self' data: blob: https: http:;",
     );
     let cached = session.cachedHtml?.get(servedPath);
     if (!cached) {
@@ -1252,6 +1663,386 @@ const REPO_CACHE_TTL_MS = 5 * 60 * 1000;
 const REPO_CACHE_MAX_ENTRIES = 60;
 const repoCache = new Map<string, { expiresAt: number; payload: Record<string, unknown> }>();
 
+function isPrivateOrReservedIp(ip: string): boolean {
+  const family = net.isIP(ip);
+  if (family === 4) {
+    const parts = ip.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (family === 6) {
+    const low = ip.toLowerCase();
+    if (low === '::1' || low === '::') return true;
+    if (low.startsWith('fc') || low.startsWith('fd') || low.startsWith('fe80:') || low.startsWith('ff')) return true;
+    if (low.startsWith('::ffff:')) {
+      return isPrivateOrReservedIp(low.slice(7));
+    }
+    return false;
+  }
+  return true;
+}
+
+async function assertSafePublicWebUrl(raw: string): Promise<URL> {
+  const trimmed = raw.trim();
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  let parsed: URL;
+  try {
+    parsed = new URL(withScheme);
+  } catch {
+    throw new Error('Enter a valid website URL (for example, https://excalidraw.com).');
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('Only http:// and https:// web app URLs are supported.');
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host === 'metadata.google.internal'
+  ) {
+    throw new Error('Local or private network URLs cannot be inspected.');
+  }
+  if (net.isIP(host)) {
+    if (isPrivateOrReservedIp(host)) {
+      throw new Error('Private or reserved IP addresses are not allowed.');
+    }
+    return parsed;
+  }
+  const records = await dns.lookup(host, { all: true, verbatim: true });
+  if (!records.length || records.some((r) => isPrivateOrReservedIp(r.address))) {
+    throw new Error('Target domain resolves to a private or unreachable network address.');
+  }
+  return parsed;
+}
+
+function decodeHtmlEntitiesSimple(input: string): string {
+  return input
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function titleFromHostname(hostname: string): string {
+  const clean = hostname.replace(/^www\./i, '').split('.')[0] || 'WebApp';
+  return clean
+    .replace(/[-_]+/g, ' ')
+    .replace(/\b\w/g, (c) => c.toUpperCase())
+    .slice(0, 60);
+}
+
+app.post('/api/inspect-url', async (req: Request, res: Response) => {
+  const rawUrl = typeof req.body?.url === 'string' ? req.body.url : '';
+  if (!rawUrl.trim()) {
+    res.status(400).json({ error: 'Enter a website URL to convert into a desktop app.' });
+    return;
+  }
+
+  let safeUrl: URL;
+  try {
+    safeUrl = await assertSafePublicWebUrl(rawUrl);
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Invalid website URL.',
+    });
+    return;
+  }
+
+  let finalUrl = safeUrl.toString();
+  let pageTitle = titleFromHostname(safeUrl.hostname);
+  let description = `Online web app (${safeUrl.hostname}) packaged to run in standalone desktop window mode with isolated session data.`;
+  let webIconUrl: string | null = null;
+  let iframeAllowed = true;
+
+  try {
+    let currentUrl = safeUrl;
+    let resp: globalThis.Response | null = null;
+
+    for (let hop = 0; hop <= 3; hop++) {
+      resp = await fetch(currentUrl.toString(), {
+        method: 'GET',
+        redirect: 'manual',
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) BloodForgeDesktopInspector/1.0',
+          Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.1',
+        },
+        signal: AbortSignal.timeout(7000),
+      });
+
+      if (resp.status >= 300 && resp.status < 400) {
+        const loc = resp.headers.get('location');
+        if (!loc) break;
+        const nextUrl = new URL(loc, currentUrl);
+        currentUrl = await assertSafePublicWebUrl(nextUrl.toString());
+        continue;
+      }
+      break;
+    }
+
+    finalUrl = currentUrl.toString();
+
+    if (resp) {
+      const xfo = (resp.headers.get('x-frame-options') || '').toLowerCase();
+      const csp = (resp.headers.get('content-security-policy') || '').toLowerCase();
+      if (xfo.includes('deny') || xfo.includes('sameorigin')) {
+        iframeAllowed = false;
+      }
+      const faMatch = /frame-ancestors\s+([^;]+)/i.exec(csp);
+      if (faMatch) {
+        const val = faMatch[1].trim();
+        if (val.includes("'none'") || (val.includes("'self'") && !val.includes('*'))) {
+          iframeAllowed = false;
+        }
+      }
+
+      const ct = (resp.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('text/html') && resp.body) {
+        const reader = resp.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let total = 0;
+        const MAX_HEAD_BYTES = 128 * 1024;
+        while (total < MAX_HEAD_BYTES) {
+          const { done, value } = await reader.read();
+          if (done || !value) break;
+          chunks.push(value);
+          total += value.byteLength;
+          if (total >= MAX_HEAD_BYTES) break;
+        }
+        reader.cancel().catch(() => {});
+        const html = Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf-8');
+
+        const ogTitle =
+          /<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']{1,160})["']/i.exec(html)?.[1] ||
+          /<meta[^>]+content=["']([^"']{1,160})["'][^>]+property=["']og:title["']/i.exec(html)?.[1];
+        const titleTag = /<title[^>]*>([^<]{1,160})<\/title>/i.exec(html)?.[1];
+        const extractedTitle = decodeHtmlEntitiesSimple(ogTitle || titleTag || '');
+        if (extractedTitle) pageTitle = extractedTitle.slice(0, 80);
+
+        const descMatch =
+          /<meta[^>]+name=["']description["'][^>]+content=["']([^"']{1,300})["']/i.exec(html)?.[1] ||
+          /<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']{1,300})["']/i.exec(html)?.[1];
+        const extractedDesc = decodeHtmlEntitiesSimple(descMatch || '');
+        if (extractedDesc) description = extractedDesc.slice(0, 260);
+
+        const iconHref =
+          /<link[^>]+rel=["'][^"']*icon[^"']*["'][^>]+href=["']([^"']{1,300})["']/i.exec(html)?.[1] ||
+          /<link[^>]+href=["']([^"']{1,300})["'][^>]+rel=["'][^"']*icon[^"']*["']/i.exec(html)?.[1];
+        if (iconHref && !iconHref.trim().toLowerCase().startsWith('data:')) {
+          try {
+            const resolvedIcon = new URL(iconHref.trim(), finalUrl);
+            if (resolvedIcon.protocol === 'https:' || resolvedIcon.protocol === 'http:') {
+              webIconUrl = resolvedIcon.toString();
+            }
+          } catch {
+            webIconUrl = null;
+          }
+        }
+      }
+    }
+  } catch {
+    // Still allow packaging the live web URL into a standalone desktop app even if the site blocks bots or times out
+    iframeAllowed = false;
+  }
+
+  const hostParts = safeUrl.hostname.toLowerCase().replace(/^www\./, '').split('.');
+  const cleanPkgName =
+    hostParts
+      .slice(0, Math.max(1, hostParts.length - 1))
+      .join('-')
+      .replace(/[^a-z0-9_-]/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 40) || 'web-desktop-app';
+
+  const owner = safeUrl.hostname.replace(/^www\./i, '');
+  const nowIso = new Date().toISOString();
+
+  res.json({
+    owner,
+    name: cleanPkgName,
+    fullName: owner,
+    displayTitle: pageTitle,
+    description,
+    htmlUrl: finalUrl,
+    homepage: finalUrl,
+    defaultBranch: 'live',
+    primaryLanguage: 'Web App',
+    stars: 0,
+    forks: 0,
+    openIssues: 0,
+    sizeKb: 0,
+    pushedAt: nowIso,
+    license: 'Online',
+    topics: ['web-app', 'desktop-mode', 'standalone'],
+    languages: [{ name: 'Web App', bytes: 100, share: 100 }],
+    contents: [],
+    readmeExcerpt: `${pageTitle}\n\nURL: ${finalUrl}\n\nThis online web application runs inside an isolated standalone desktop window with its own persistent profile, cookies, and native window dimensions.`,
+    packageVersion: '1.0.0',
+    sourceKind: 'url',
+    sourceSessionId: null,
+    previewId: null,
+    previewUrl: null,
+    isStaticRunnable: false,
+    isSourceOnlyVite: false,
+    hasBuildScript: false,
+    embeddedFileCount: 0,
+    iframeAllowed,
+    webIconUrl,
+    detected: {
+      kind: 'web',
+      label: 'Live Web App (Desktop Mode)',
+      entryHint: finalUrl,
+      buildCommand: 'Launch in standalone Chromium --app desktop window',
+      runStrategy: 'webview_bundle',
+      recommendedCaps: ['.Net', '.Fs', '.Clipboard'],
+    },
+    inspectedAt: nowIso,
+  });
+});
+
+app.post('/api/agent/check-connectivity', async (req: Request, res: Response) => {
+  const unrestricted = Boolean(req.body?.unrestricted);
+  const scopes = (req.body?.scopes ?? {}) as {
+    github?: boolean;
+    webUrl?: boolean;
+    pages?: boolean;
+    releases?: boolean;
+  };
+  const rawWebUrl = typeof req.body?.webUrl === 'string' ? req.body.webUrl.trim() : '';
+  const rawCustomUrls = Array.isArray(req.body?.customUrls)
+    ? req.body.customUrls
+        .filter((u: unknown): u is string => typeof u === 'string' && u.trim().length > 0)
+        .map((u: string) => u.trim())
+        .slice(0, 6)
+    : [];
+
+  const results: Array<{
+    scope: 'github' | 'webUrl' | 'pages' | 'releases' | 'custom';
+    target: string;
+    reachable: boolean;
+    status: number | null;
+    latencyMs: number;
+    detail: string;
+  }> = [];
+
+  const checkEndpoint = async (
+    scope: 'github' | 'webUrl' | 'pages' | 'releases' | 'custom',
+    target: string,
+    opts?: { headers?: Record<string, string>; method?: 'GET' | 'HEAD'; validateSsrf?: boolean },
+  ) => {
+    const t0 = Date.now();
+    try {
+      let checkUrl = target;
+      if (opts?.validateSsrf) {
+        checkUrl = (await assertSafePublicWebUrl(target)).toString();
+      }
+      let resp = await fetch(checkUrl, {
+        method: opts?.method ?? 'GET',
+        headers: opts?.headers,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(6000),
+      });
+      if (opts?.method === 'HEAD' && resp.status === 405) {
+        resp = await fetch(checkUrl, {
+          method: 'GET',
+          headers: opts?.headers,
+          redirect: 'manual',
+          signal: AbortSignal.timeout(6000),
+        });
+      }
+      // Consume/cancel body immediately to free sockets
+      if (resp.body) {
+        resp.body.cancel().catch(() => {});
+      }
+      const reachable = resp.status > 0 && resp.status < 500;
+      results.push({
+        scope,
+        target: checkUrl,
+        reachable,
+        status: resp.status,
+        latencyMs: Date.now() - t0,
+        detail: reachable ? `HTTP ${resp.status}` : `Server returned HTTP ${resp.status}`,
+      });
+    } catch (err) {
+      results.push({
+        scope,
+        target,
+        reachable: false,
+        status: null,
+        latencyMs: Date.now() - t0,
+        detail: err instanceof Error ? err.message.slice(0, 120) : 'Connection failed.',
+      });
+    }
+  };
+
+  const tasks: Array<Promise<void>> = [];
+  if (unrestricted || scopes.github) {
+    tasks.push(checkEndpoint('github', 'https://api.github.com/rate_limit', { headers: githubHeaders() }));
+  }
+  if (unrestricted || scopes.pages) {
+    tasks.push(checkEndpoint('pages', 'https://api.github.com/', { method: 'HEAD', headers: githubHeaders() }));
+  }
+  if (unrestricted || scopes.releases) {
+    tasks.push(checkEndpoint('releases', 'https://uploads.github.com/', { method: 'HEAD' }));
+  }
+  if ((unrestricted || scopes.webUrl) && rawWebUrl) {
+    tasks.push(
+      checkEndpoint('webUrl', rawWebUrl, {
+        method: 'HEAD',
+        validateSsrf: true,
+        headers: { 'User-Agent': 'BloodForgeAgentCheck/1.0' },
+      }),
+    );
+  } else if (scopes.webUrl && !rawWebUrl) {
+    results.push({
+      scope: 'webUrl',
+      target: '',
+      reachable: false,
+      status: null,
+      latencyMs: 0,
+      detail: 'No live web app URL configured.',
+    });
+  }
+
+  if (unrestricted && rawCustomUrls.length > 0) {
+    for (const customUrl of rawCustomUrls) {
+      tasks.push(
+        checkEndpoint('custom', customUrl, {
+          method: 'HEAD',
+          validateSsrf: true,
+          headers: { 'User-Agent': 'BloodForgeAgentCheck/1.0' },
+        }),
+      );
+    }
+  }
+
+  if (tasks.length === 0 && results.length === 0) {
+    res.status(400).json({ error: 'Enable at least one network scope or unrestricted access to run a connectivity check.' });
+    return;
+  }
+
+  await Promise.all(tasks);
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    ok: results.every((r) => r.reachable),
+    unrestricted,
+    checkedAt: new Date().toISOString(),
+    results,
+  });
+});
+
 app.post('/api/inspect', async (req: Request, res: Response) => {
   const rawUrl = typeof req.body?.repoUrl === 'string' ? req.body.repoUrl : '';
   const target = parseGitHubTarget(rawUrl);
@@ -1274,8 +2065,22 @@ app.post('/api/inspect', async (req: Request, res: Response) => {
   const headers = githubHeaders();
   const baseUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
 
+  const fetchGh = async (url: string, timeoutMs = 20000, retries = 1): Promise<globalThis.Response> => {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        return await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
+      } catch (err) {
+        lastErr = err;
+        if (attempt === retries) throw err;
+        await new Promise((resolve) => setTimeout(resolve, 600));
+      }
+    }
+    throw lastErr;
+  };
+
   try {
-    const repoResp = await fetch(baseUrl, { headers, signal: AbortSignal.timeout(10000) });
+    const repoResp = await fetchGh(baseUrl, 20000, 1);
 
     if (repoResp.status === 404) {
       res.status(404).json({
@@ -1320,11 +2125,11 @@ app.post('/api/inspect', async (req: Request, res: Response) => {
     };
 
     const [contentsResp, languagesResp] = await Promise.all([
-      fetch(`${baseUrl}/contents`, { headers, signal: AbortSignal.timeout(10000) }),
-      fetch(`${baseUrl}/languages`, { headers, signal: AbortSignal.timeout(10000) }),
+      fetchGh(`${baseUrl}/contents`, 18000, 1).catch(() => null),
+      fetchGh(`${baseUrl}/languages`, 15000, 0).catch(() => null),
     ]);
 
-    const contentsRaw = contentsResp.ok ? ((await contentsResp.json()) as unknown) : [];
+    const contentsRaw = contentsResp && contentsResp.ok ? ((await contentsResp.json().catch(() => [])) as unknown) : [];
     const contents: GitHubContentEntry[] = Array.isArray(contentsRaw)
       ? contentsRaw.slice(0, 60).map((item: Record<string, unknown>) => ({
           name: String(item.name ?? ''),
@@ -1334,7 +2139,10 @@ app.post('/api/inspect', async (req: Request, res: Response) => {
         }))
       : [];
 
-    const languagesRaw = languagesResp.ok ? ((await languagesResp.json()) as Record<string, number>) : {};
+    const languagesRaw =
+      languagesResp && languagesResp.ok
+        ? ((await languagesResp.json().catch(() => ({}))) as Record<string, number>)
+        : {};
     const totalBytes = Object.values(languagesRaw).reduce((sum, n) => sum + (typeof n === 'number' ? n : 0), 0);
     const languages = Object.entries(languagesRaw)
       .filter(([, bytes]) => typeof bytes === 'number' && bytes > 0)
@@ -1346,48 +2154,44 @@ app.post('/api/inspect', async (req: Request, res: Response) => {
         share: totalBytes > 0 ? Math.round((bytes / totalBytes) * 1000) / 10 : 0,
       }));
 
-    let pkgJson: Record<string, unknown> | null = null;
     const hasPkgJson = contents.some((c) => c.type === 'file' && c.name === 'package.json');
-    if (hasPkgJson) {
-      const pkgResp = await fetch(`${baseUrl}/contents/package.json`, {
-        headers,
-        signal: AbortSignal.timeout(8000),
-      });
-      if (pkgResp.ok) {
-        const pkgMeta = (await pkgResp.json()) as { content?: string; encoding?: string };
-        if (pkgMeta.content && pkgMeta.encoding === 'base64') {
-          try {
-            const decoded = Buffer.from(pkgMeta.content.replace(/\n/g, ''), 'base64').toString('utf-8');
-            const parsed = JSON.parse(decoded) as unknown;
-            if (parsed && typeof parsed === 'object') {
-              pkgJson = parsed as Record<string, unknown>;
-            }
-          } catch {
-            pkgJson = null;
+    const readmeEntry = contents.find((c) => c.type === 'file' && /^readme(\.[a-z]+)?$/i.test(c.name));
+
+    const [pkgResp, readmeResp] = await Promise.all([
+      hasPkgJson ? fetchGh(`${baseUrl}/contents/package.json`, 15000, 0).catch(() => null) : Promise.resolve(null),
+      readmeEntry
+        ? fetchGh(`${baseUrl}/contents/${encodeURIComponent(readmeEntry.name)}`, 15000, 0).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
+    let pkgJson: Record<string, unknown> | null = null;
+    if (pkgResp && pkgResp.ok) {
+      const pkgMeta = (await pkgResp.json().catch(() => ({}))) as { content?: string; encoding?: string };
+      if (pkgMeta.content && pkgMeta.encoding === 'base64') {
+        try {
+          const decoded = Buffer.from(pkgMeta.content.replace(/\n/g, ''), 'base64').toString('utf-8');
+          const parsed = JSON.parse(decoded) as unknown;
+          if (parsed && typeof parsed === 'object') {
+            pkgJson = parsed as Record<string, unknown>;
           }
+        } catch {
+          pkgJson = null;
         }
       }
     }
 
     let readmeExcerpt = '';
-    const readmeEntry = contents.find((c) => c.type === 'file' && /^readme(\.[a-z]+)?$/i.test(c.name));
-    if (readmeEntry) {
-      const readmeResp = await fetch(`${baseUrl}/contents/${encodeURIComponent(readmeEntry.name)}`, {
-        headers,
-        signal: AbortSignal.timeout(8000),
-      });
-      if (readmeResp.ok) {
-        const readmeMeta = (await readmeResp.json()) as { content?: string; encoding?: string };
-        if (readmeMeta.content && readmeMeta.encoding === 'base64') {
-          const decoded = Buffer.from(readmeMeta.content.replace(/\n/g, ''), 'base64').toString('utf-8');
-          readmeExcerpt = decoded
-            .replace(/\r\n/g, '\n')
-            .split('\n')
-            .filter((line) => line.trim() !== '')
-            .slice(0, 12)
-            .join('\n')
-            .slice(0, 900);
-        }
+    if (readmeResp && readmeResp.ok) {
+      const readmeMeta = (await readmeResp.json().catch(() => ({}))) as { content?: string; encoding?: string };
+      if (readmeMeta.content && readmeMeta.encoding === 'base64') {
+        const decoded = Buffer.from(readmeMeta.content.replace(/\n/g, ''), 'base64').toString('utf-8');
+        readmeExcerpt = decoded
+          .replace(/\r\n/g, '\n')
+          .split('\n')
+          .filter((line) => line.trim() !== '')
+          .slice(0, 12)
+          .join('\n')
+          .slice(0, 900);
       }
     }
 
@@ -1753,6 +2557,7 @@ interface BuildJobResult {
   totalBytes: number;
   buildDurationMs: number;
   builtDir: string;
+  hasFullStackBackend?: boolean;
 }
 
 type BuildJobStage = 'extracting' | 'installing' | 'building' | 'packaging' | 'ready' | 'failed';
@@ -1940,42 +2745,163 @@ app.post('/api/build-app', (req: Request, res: Response) => {
           /^[A-Za-z0-9._/-]{1,80}$/.test(branch) && !branch.startsWith('-') && !branch.includes('..')
             ? branch
             : 'main';
-        const cloneUrl = `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}.git`;
-        setStage('extracting', `Cloning ${owner}/${repo} (${safeBranch}, shallow)...`);
+        const encodedBranchPath = safeBranch.split('/').map(encodeURIComponent).join('/');
+        const tarCandidates = [
+          `https://codeload.github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/tar.gz/refs/heads/${encodedBranchPath}`,
+          `https://codeload.github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/tar.gz/${encodedBranchPath}`,
+        ];
 
-        const cloneCode = await runCommandWithStream(
-          'git',
-          [
-            '-c', 'core.symlinks=false',
-            '-c', 'core.hooksPath=/dev/null',
-            '-c', 'protocol.file.allow=never',
-            '-c', 'protocol.http.allow=never',
-            'clone',
-            '--depth=1',
-            '--single-branch',
-            '--no-tags',
-            '--branch', safeBranch,
-            '--',
-            cloneUrl,
-            '.',
-          ],
-          tempDir,
-          150000,
-          (level, text) => pushLog(level, text),
-          { GIT_TERMINAL_PROMPT: '0' },
-          job.abortController.signal,
-          'Cloning repository',
-        );
+        let fetchedViaTar = false;
+        const tarPath = path.join(tempDir, '.bf_repo.tar.gz');
+        const MAX_TAR_BYTES = 120 * 1024 * 1024;
+        setStage('extracting', `Downloading ${owner}/${repo} (${safeBranch})...`);
 
-        if (job.abortController.signal.aborted) {
-          throw new Error('Build cancelled.');
+        try {
+          let tarResp: globalThis.Response | null = null;
+          for (const tarUrl of tarCandidates) {
+            if (job.abortController.signal.aborted) throw new Error('Build cancelled.');
+            const dlAbort = new AbortController();
+            const onJobAbort = () => dlAbort.abort();
+            job.abortController.signal.addEventListener('abort', onJobAbort, { once: true });
+            const timer = setTimeout(() => dlAbort.abort(), 90000);
+            try {
+              const r = await fetch(tarUrl, {
+                headers: { 'User-Agent': 'BloodForge' },
+                signal: dlAbort.signal,
+              });
+              if (r.ok && r.body) {
+                tarResp = r;
+                break;
+              }
+              if (r.status !== 404) {
+                pushLog('info', `Archive download returned HTTP ${r.status}; trying fallback...`);
+                break;
+              }
+            } finally {
+              clearTimeout(timer);
+              job.abortController.signal.removeEventListener('abort', onJobAbort);
+            }
+          }
+
+          if (tarResp && tarResp.body) {
+            const ws = fs.createWriteStream(tarPath);
+            let downloadedBytes = 0;
+            let lastProgressAt = Date.now();
+            const reader = tarResp.body.getReader();
+            try {
+              while (true) {
+                if (job.abortController.signal.aborted) {
+                  await reader.cancel().catch(() => {});
+                  throw new Error('Build cancelled.');
+                }
+                const { done, value } = await reader.read();
+                if (done) break;
+                downloadedBytes += value.byteLength;
+                if (downloadedBytes > MAX_TAR_BYTES) {
+                  await reader.cancel().catch(() => {});
+                  throw new Error('Repository archive exceeds the 120 MB download limit.');
+                }
+                if (!ws.write(value)) {
+                  await new Promise<void>((resolve, reject) => {
+                    ws.once('drain', resolve);
+                    ws.once('error', reject);
+                  });
+                }
+                const now = Date.now();
+                if (now - lastProgressAt >= 2000) {
+                  lastProgressAt = now;
+                  pushLog('info', `Downloading repository archive... ${(downloadedBytes / (1024 * 1024)).toFixed(1)} MB`);
+                }
+              }
+              await new Promise<void>((resolve, reject) => {
+                ws.once('finish', resolve);
+                ws.once('error', reject);
+                ws.end();
+              });
+            } catch (streamErr) {
+              ws.destroy();
+              throw streamErr;
+            }
+
+            pushLog('info', `Downloaded ${(downloadedBytes / (1024 * 1024)).toFixed(2)} MB archive. Extracting...`);
+
+            // Verify tar entry paths contain no traversal or absolute escapes before extracting
+            const { stdout: entryList } = await execFileAsync('tar', ['-tzf', tarPath], {
+              timeout: 30000,
+              maxBuffer: 10 * 1024 * 1024,
+            });
+            for (const line of entryList.split('\n')) {
+              const entry = line.trim();
+              if (!entry) continue;
+              if (entry.startsWith('/') || entry.split('/').includes('..')) {
+                throw new Error('Repository archive contains an unsafe file path.');
+              }
+            }
+
+            await execFileAsync(
+              'tar',
+              ['-xzf', tarPath, '-C', tempDir, '--strip-components=1', '--no-same-owner', '--no-same-permissions'],
+              { timeout: 60000 },
+            );
+            fetchedViaTar = true;
+          }
+        } catch (tarErr) {
+          if (job.abortController.signal.aborted) {
+            throw new Error('Build cancelled.');
+          }
+          const msg = tarErr instanceof Error ? tarErr.message : 'archive fetch failed';
+          if (/exceeds the 120 MB|unsafe file path/i.test(msg)) {
+            throw tarErr;
+          }
+          pushLog('info', `Fast archive download failed (${msg}); falling back to shallow git clone...`);
+          // Clear any partial extraction before fallback clone
+          try {
+            for (const name of fs.readdirSync(tempDir)) {
+              fs.rmSync(path.join(tempDir, name), { recursive: true, force: true });
+            }
+          } catch {}
+        } finally {
+          fs.promises.rm(tarPath, { force: true }).catch(() => {});
         }
-        if (cloneCode !== 0) {
-          throw new Error(`Could not clone ${owner}/${repo} (branch "${safeBranch}"). Confirm the repository is public and try again.`);
-        }
 
-        // Remove git metadata immediately after clone
-        fs.rmSync(path.join(tempDir, '.git'), { recursive: true, force: true });
+        if (!fetchedViaTar) {
+          const cloneUrl = `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}.git`;
+          setStage('extracting', `Cloning ${owner}/${repo} (${safeBranch}, shallow)...`);
+
+          const cloneCode = await runCommandWithStream(
+            'git',
+            [
+              '-c', 'core.symlinks=false',
+              '-c', 'core.hooksPath=/dev/null',
+              '-c', 'protocol.file.allow=never',
+              '-c', 'protocol.http.allow=never',
+              'clone',
+              '--depth=1',
+              '--single-branch',
+              '--no-tags',
+              '--branch', safeBranch,
+              '--',
+              cloneUrl,
+              '.',
+            ],
+            tempDir,
+            150000,
+            (level, text) => pushLog(level, text),
+            { GIT_TERMINAL_PROMPT: '0' },
+            job.abortController.signal,
+            'Cloning repository',
+          );
+
+          if (job.abortController.signal.aborted) {
+            throw new Error('Build cancelled.');
+          }
+          if (cloneCode !== 0) {
+            throw new Error(`Could not clone ${owner}/${repo} (branch "${safeBranch}"). Confirm the repository is public and try again.`);
+          }
+
+          // Remove git metadata immediately after clone
+          fs.rmSync(path.join(tempDir, '.git'), { recursive: true, force: true });
+        }
 
         // Bound extracted workspace size safely (250 MB cap)
         let fileCount = 0;
@@ -2372,6 +3298,8 @@ process.exit(res.status ?? 1);
         throw new Error(`No index.html found in built output (${outputDirRel}).`);
       }
 
+      const serverBundled = await tryBundleRepoServer(tempDir, pushLog);
+
       let totalBytes = 0;
       for (const buf of builtFiles.values()) totalBytes += buf.length;
 
@@ -2385,12 +3313,14 @@ process.exit(res.status ?? 1);
         isStaticRunnable: true,
         isSourceOnlyVite: false,
         files: builtFiles,
+        serverBundle: serverBundled?.bundle,
+        serverEntry: serverBundled?.entry,
       });
 
       const durationMs = Date.now() - startedAt;
       pushLog(
         'success',
-        `Build complete: ${builtFiles.size} files (${(totalBytes / 1024).toFixed(1)} KB) in ${(durationMs / 1000).toFixed(1)}s.`,
+        `Build complete: ${builtFiles.size} files (${(totalBytes / 1024).toFixed(1)} KB) in ${(durationMs / 1000).toFixed(1)}s.${serverBundled ? ' Full-stack backend included.' : ''}`,
       );
       job.result = {
         previewId,
@@ -2399,6 +3329,7 @@ process.exit(res.status ?? 1);
         totalBytes,
         buildDurationMs: durationMs,
         builtDir: outputDirRel,
+        hasFullStackBackend: Boolean(serverBundled),
       };
       job.stage = 'ready';
       job.status = 'ready';
@@ -2697,6 +3628,12 @@ self.addEventListener("fetch", (e) => {
       fs.writeFileSync(assetsPath, JSON.stringify(assetsObj));
     }
 
+    const hasServerBundle = Boolean(session?.serverBundle && session.serverBundle.length > 0);
+    const serverBundlePath = path.join(tempDir, 'server_bundle.js');
+    if (hasServerBundle && session?.serverBundle) {
+      fs.writeFileSync(serverBundlePath, session.serverBundle);
+    }
+
     const launcherCode = buildWindowsLauncherCode({
       appTitle,
       packageName: safePkg,
@@ -2706,17 +3643,20 @@ self.addEventListener("fetch", (e) => {
       appUrl,
       repoUrl,
       hasEmbeddedAssets,
+      hasServerBundle,
     });
     fs.writeFileSync(launcherPath, launcherCode, 'utf-8');
 
     const compileArgs = ['build', '--compile', `--target=${spec.bunTarget}`];
     if (spec.hideConsole) compileArgs.push('--windows-hide-console');
+    if (hasServerBundle) compileArgs.push(...FULLSTACK_EXTERNAL_FLAGS);
     compileArgs.push(launcherPath, '--outfile', outPath);
 
     await execFileAsync('bun', compileArgs, { cwd: tempDir, timeout: 180000 });
 
     // Free intermediate source/assets from RAM-backed tmpfs immediately
     fs.promises.rm(assetsPath, { force: true }).catch(() => {});
+    fs.promises.rm(serverBundlePath, { force: true }).catch(() => {});
     fs.promises.rm(launcherPath, { force: true }).catch(() => {});
 
     if (!fs.existsSync(outPath)) {
@@ -3443,6 +4383,11 @@ npx cap sync android
       fs.writeFileSync(path.join(tempDir, 'embedded_assets.json'), JSON.stringify(assetsObj));
     }
 
+    const hasServerBundle = Boolean(session?.serverBundle && session.serverBundle.length > 0);
+    if (hasServerBundle && session?.serverBundle) {
+      fs.writeFileSync(path.join(tempDir, 'server_bundle.js'), session.serverBundle);
+    }
+
     const launcherCode = buildWindowsLauncherCode({
       appTitle,
       packageName: safePkg,
@@ -3452,11 +4397,13 @@ npx cap sync android
       appUrl,
       repoUrl,
       hasEmbeddedAssets,
+      hasServerBundle,
     });
     fs.writeFileSync(launcherPath, launcherCode, 'utf-8');
 
     const compileArgs = ['build', '--compile', `--target=${spec.bunTarget}`];
     if (spec.hideConsole) compileArgs.push('--windows-hide-console');
+    if (hasServerBundle) compileArgs.push(...FULLSTACK_EXTERNAL_FLAGS);
     compileArgs.push(launcherPath, '--outfile', outPath);
 
     await execFileAsync('bun', compileArgs, { cwd: tempDir, timeout: 180000 });
@@ -3584,6 +4531,11 @@ app.post('/api/build-exe', async (req: Request, res: Response) => {
       fs.writeFileSync(path.join(tempDir, 'embedded_assets.json'), JSON.stringify(assetsObj));
     }
 
+    const hasServerBundle = Boolean(session?.serverBundle && session.serverBundle.length > 0);
+    if (hasServerBundle && session?.serverBundle) {
+      fs.writeFileSync(path.join(tempDir, 'server_bundle.js'), session.serverBundle);
+    }
+
     const launcherCode = buildWindowsLauncherCode({
       appTitle,
       packageName: safePkg,
@@ -3593,22 +4545,22 @@ app.post('/api/build-exe', async (req: Request, res: Response) => {
       appUrl,
       repoUrl,
       hasEmbeddedAssets,
+      hasServerBundle,
     });
     fs.writeFileSync(launcherPath, launcherCode, 'utf-8');
 
-    await execFileAsync(
-      'bun',
-      [
-        'build',
-        '--compile',
-        '--target=bun-windows-x64',
-        '--windows-hide-console',
-        launcherPath,
-        '--outfile',
-        exePath,
-      ],
-      { cwd: tempDir, timeout: 180000 },
-    );
+    const exeArgs = [
+      'build',
+      '--compile',
+      '--target=bun-windows-x64',
+      '--windows-hide-console',
+      ...(hasServerBundle ? FULLSTACK_EXTERNAL_FLAGS : []),
+      launcherPath,
+      '--outfile',
+      exePath,
+    ];
+
+    await execFileAsync('bun', exeArgs, { cwd: tempDir, timeout: 180000 });
 
     if (!fs.existsSync(exePath)) {
       throw new Error('Compiler did not produce executable output.');
@@ -4013,13 +4965,18 @@ async function buildArtifactInMemory(params: {
       }
       fs.writeFileSync(path.join(tempDir, 'embedded_assets.json'), JSON.stringify(assetsObj));
     }
+    const hasServerBundle = Boolean(session?.serverBundle && session.serverBundle.length > 0);
+    if (hasServerBundle && session?.serverBundle) {
+      fs.writeFileSync(path.join(tempDir, 'server_bundle.js'), session.serverBundle);
+    }
     fs.writeFileSync(
       launcherPath,
-      buildWindowsLauncherCode({ appTitle, packageName: safePkg, width, height, portable: spec.portable, appUrl, repoUrl, hasEmbeddedAssets }),
+      buildWindowsLauncherCode({ appTitle, packageName: safePkg, width, height, portable: spec.portable, appUrl, repoUrl, hasEmbeddedAssets, hasServerBundle }),
       'utf-8',
     );
     const args = ['build', '--compile', `--target=${spec.bunTarget}`];
     if (spec.hideConsole) args.push('--windows-hide-console');
+    if (hasServerBundle) args.push(...FULLSTACK_EXTERNAL_FLAGS);
     args.push(launcherPath, '--outfile', outPath);
     await execFileAsync('bun', args, { cwd: tempDir, timeout: 180000 });
     if (!fs.existsSync(outPath)) throw new Error('Compiler did not produce executable output.');
@@ -5236,15 +6193,248 @@ app.post('/api/github-hub/repo-file', async (req: Request, res: Response) => {
   }
 });
 
+app.post('/api/export/self-prepare', async (req: Request, res: Response) => {
+  const targetRaw = typeof req.body?.target === 'string' ? req.body.target : 'win-x64-exe';
+  const targetMap: Record<
+    string,
+    { bunTarget: string; outName: string; hideConsole: boolean; portable: boolean; wrapZip: boolean }
+  > = {
+    'win-x64-exe': { bunTarget: 'bun-windows-x64', outName: 'bloodforge-x64.exe', hideConsole: true, portable: false, wrapZip: false },
+    'win-x64-portable': { bunTarget: 'bun-windows-x64', outName: 'bloodforge-portable-x64.exe', hideConsole: true, portable: true, wrapZip: true },
+    'linux-x64': { bunTarget: 'bun-linux-x64', outName: 'bloodforge-linux-x64', hideConsole: false, portable: true, wrapZip: true },
+    'macos-arm64': { bunTarget: 'bun-darwin-arm64', outName: 'bloodforge-macos-arm64', hideConsole: false, portable: true, wrapZip: true },
+    'macos-x64': { bunTarget: 'bun-darwin-x64', outName: 'bloodforge-macos-x64', hideConsole: false, portable: true, wrapZip: true },
+  };
+  const spec = targetMap[targetRaw];
+  if (!spec) {
+    res.status(400).json({ error: 'Unsupported self-export desktop target.' });
+    return;
+  }
+
+  if (activeExeBuilds >= MAX_CONCURRENT_EXE_BUILDS) {
+    res.status(429).json({
+      error: 'Another desktop executable build is running right now. Please try again in a few seconds.',
+    });
+    return;
+  }
+
+  pruneExportArtifacts(160 * 1024 * 1024);
+  activeExeBuilds += 1;
+  let tempDir: string | null = null;
+  const cleanup = () => {
+    if (tempDir) {
+      const dir = tempDir;
+      tempDir = null;
+      fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
+  };
+
+  try {
+    const distDir = path.resolve(__dirname, 'dist');
+    if (!fs.existsSync(path.join(distDir, 'index.html'))) {
+      await execFileAsync('npm', ['run', 'build'], { cwd: __dirname, timeout: 120000 });
+    }
+    const { files } = collectOutputFiles(distDir);
+    if (!files.has('index.html')) {
+      throw new Error('Could not locate compiled frontend dist/index.html for self-export.');
+    }
+
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bf-self-'));
+    const assetsPath = path.join(tempDir, 'embedded_assets.json');
+    const serverBundlePath = path.join(tempDir, 'server_bundle.js');
+    const launcherPath = path.join(tempDir, 'launcher.ts');
+    const outPath = path.join(tempDir, spec.outName);
+
+    const assetsObj: Record<string, { mime: string; b64: string }> = {};
+    for (const [relPath, buf] of files.entries()) {
+      assetsObj[relPath] = { mime: guessMimeType(relPath), b64: buf.toString('base64') };
+    }
+    fs.writeFileSync(assetsPath, JSON.stringify(assetsObj));
+
+    await execFileAsync(
+      'bun',
+      [
+        'build',
+        path.resolve(__dirname, 'server.ts'),
+        '--target=bun',
+        '--define',
+        'process.env.NODE_ENV="production"',
+        ...FULLSTACK_EXTERNAL_FLAGS,
+        '--outfile',
+        serverBundlePath,
+      ],
+      { cwd: __dirname, timeout: 60000 },
+    );
+
+    const launcherCode = buildWindowsLauncherCode({
+      appTitle: 'BloodForge',
+      packageName: 'bloodforge',
+      width: 1320,
+      height: 860,
+      portable: spec.portable,
+      appUrl: null,
+      repoUrl: 'https://github.com',
+      hasEmbeddedAssets: true,
+      hasServerBundle: true,
+    });
+    fs.writeFileSync(launcherPath, launcherCode, 'utf-8');
+
+    const compileArgs = [
+      'build',
+      '--compile',
+      `--target=${spec.bunTarget}`,
+      ...(spec.hideConsole ? ['--windows-hide-console'] : []),
+      ...FULLSTACK_EXTERNAL_FLAGS,
+      launcherPath,
+      '--outfile',
+      outPath,
+    ];
+    await execFileAsync('bun', compileArgs, { cwd: tempDir, timeout: 180000 });
+
+    fs.promises.rm(assetsPath, { force: true }).catch(() => {});
+    fs.promises.rm(serverBundlePath, { force: true }).catch(() => {});
+    fs.promises.rm(launcherPath, { force: true }).catch(() => {});
+
+    if (!fs.existsSync(outPath)) {
+      throw new Error('Compiler did not produce executable output.');
+    }
+
+    if (spec.wrapZip) {
+      const zipName = `${spec.outName}.zip`;
+      const zipPath = path.join(tempDir, zipName);
+      const zip = new JSZip();
+      const folder = zip.folder('bloodforge');
+      if (!folder) throw new Error('Could not initialize archive.');
+      folder.file(spec.outName, fs.createReadStream(outPath), { unixPermissions: '755' });
+      folder.folder('data');
+      folder.file(
+        'README.txt',
+        `BloodForge Full-Stack Desktop (${targetRaw})\n\nRuns the complete BloodForge frontend and Express API server locally on 127.0.0.1.\n`,
+      );
+      await new Promise<void>((resolve, reject) => {
+        const ws = fs.createWriteStream(zipPath);
+        const zs = zip.generateNodeStream({
+          type: 'nodebuffer',
+          streamFiles: true,
+          compression: 'DEFLATE',
+          compressionOptions: { level: 3 },
+        });
+        ws.on('finish', resolve);
+        ws.on('error', reject);
+        zs.on('error', reject);
+        zs.pipe(ws);
+      });
+      fs.promises.rm(outPath, { force: true }).catch(() => {});
+      const stat = fs.statSync(zipPath);
+      const art = storeExportArtifact({
+        dir: tempDir,
+        filePath: zipPath,
+        fileName: zipName,
+        mimeType: 'application/zip',
+        size: stat.size,
+      });
+      tempDir = null;
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        downloadId: art.id,
+        fileName: art.fileName,
+        size: art.size,
+        mimeType: art.mimeType,
+        expiresAt: art.expiresAt,
+      });
+      return;
+    }
+
+    const stat = fs.statSync(outPath);
+    const art = storeExportArtifact({
+      dir: tempDir,
+      filePath: outPath,
+      fileName: spec.outName,
+      mimeType: 'application/vnd.microsoft.portable-executable',
+      size: stat.size,
+    });
+    tempDir = null;
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      downloadId: art.id,
+      fileName: art.fileName,
+      size: art.size,
+      mimeType: art.mimeType,
+      expiresAt: art.expiresAt,
+    });
+  } catch (err) {
+    cleanup();
+    const message = err instanceof Error ? err.message.slice(0, 220) : 'Self-export compilation failed.';
+    res.status(500).json({ error: `BloodForge self-export failed: ${message}` });
+  } finally {
+    activeExeBuilds = Math.max(0, activeExeBuilds - 1);
+  }
+});
+
+app.all('/api/*', (req: Request, res: Response) => {
+  res.status(404).json({
+    error: `API endpoint not found: ${req.method} ${req.path}`,
+  });
+});
+
 async function startServer() {
   const isProduction = process.env.NODE_ENV === 'production';
 
   if (isProduction) {
-    const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req: Request, res: Response) => {
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
+    const embeddedMap = (
+      globalThis as { __BF_EMBEDDED_ASSETS__?: Record<string, { mime: string; b64: string }> }
+    ).__BF_EMBEDDED_ASSETS__;
+
+    if (embeddedMap && Object.keys(embeddedMap).length > 0) {
+      const indexEntry = embeddedMap['index.html'];
+      app.get('*', (req: Request, res: Response) => {
+        let reqPath = '';
+        try {
+          reqPath = decodeURIComponent(req.path).replace(/\\/g, '/').replace(/^\/+/, '');
+        } catch {
+          res.status(400).send('Bad Request');
+          return;
+        }
+        if (!reqPath || reqPath.endsWith('/')) reqPath += 'index.html';
+        const hit = embeddedMap[reqPath];
+        if (hit) {
+          res.setHeader('Content-Type', hit.mime || guessMimeType(reqPath));
+          res.setHeader('Cache-Control', 'no-store');
+          res.send(Buffer.from(hit.b64, 'base64'));
+          return;
+        }
+        if (!path.extname(reqPath) && indexEntry) {
+          res.setHeader('Content-Type', indexEntry.mime || 'text/html; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
+          res.send(Buffer.from(indexEntry.b64, 'base64'));
+          return;
+        }
+        res.status(404).send('Not Found');
+      });
+    } else {
+      const distCandidates = [
+        process.env.BF_DIST_DIR ? path.resolve(process.env.BF_DIST_DIR) : '',
+        path.resolve(__dirname, 'dist'),
+        path.resolve(process.cwd(), 'dist'),
+      ].filter(Boolean);
+      const distPath =
+        distCandidates.find((dir) => fs.existsSync(path.join(dir, 'index.html'))) ||
+        distCandidates[0];
+      const indexHtmlPath = path.join(distPath, 'index.html');
+      app.use(express.static(distPath));
+      app.get('*', (_req: Request, res: Response) => {
+        try {
+          const html = fs.readFileSync(indexHtmlPath);
+          res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
+          res.send(html);
+        } catch {
+          res.status(500).send('Application assets could not be loaded.');
+        }
+      });
+    }
   } else {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -5255,8 +6445,9 @@ async function startServer() {
   }
 
   const port = Number(process.env.PORT) || 3000;
-  const server = app.listen(port, '0.0.0.0', () => {
-    console.log(`BloodForge server running on http://localhost:${port}`);
+  const host = process.env.BF_HOST || '0.0.0.0';
+  const server = app.listen(port, host, () => {
+    console.log(`BloodForge server running on http://${host === '0.0.0.0' ? 'localhost' : host}:${port}`);
   });
   server.requestTimeout = 600000;
   server.headersTimeout = 605000;
