@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Download, Loader2, Monitor, Globe, Smartphone, Terminal, Code2, Play, Upload } from 'lucide-react';
+import { Download, Loader2, Monitor, Globe, Smartphone, Terminal, Code2, Play, Upload, Cpu } from 'lucide-react';
 import type { DesktopConfig, ExportTargetId, InspectedRepo, UiLanguage } from '../types';
 import { getCopy } from '../lib/i18n';
 import { GitHubReleaseModal } from './GitHubReleaseModal';
@@ -224,6 +224,41 @@ export function ExportsView({
       {!readyForDesktop && (
         <div className="px-4 py-3 rounded-md border border-[#FDE68A] dark:border-[#78350F] bg-[#FFFBEB] dark:bg-[#271C0B] text-xs text-[#92400E] dark:text-[#FCD34D]">
           {t.exportNeedsBuild}
+        </div>
+      )}
+
+      {repo.aiRequirements?.usesAi && (
+        <div className="px-4 py-3.5 rounded-md border border-[#C7D2FE] dark:border-[#312E81] bg-[#EEF2FF]/70 dark:bg-[#171B30]/70 text-xs text-[#1E1B4B] dark:text-[#E0E7FF] space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-semibold">
+              <Cpu className="w-4 h-4 text-[#4338CA] dark:text-[#818CF8] shrink-0" />
+              <span>
+                {lang === 'ar'
+                  ? 'هذا التطبيق يعتمد على واجهات نماذج الذكاء الاصطناعي (AI Model APIs)'
+                  : 'AI Model API Integration Detected'}
+              </span>
+            </div>
+            {repo.aiRequirements.providers.length > 0 && (
+              <span className="font-mono text-[11px] text-[#4338CA] dark:text-[#A5B4FC]" dir="ltr">
+                {repo.aiRequirements.providers.map((p) => p.name).join(' · ')}
+              </span>
+            )}
+          </div>
+          <p className="text-[11px] leading-relaxed text-[#312E81] dark:text-[#C7D2FE]">
+            {lang === 'ar'
+              ? 'يتصل ملف سطح المكتب الناتج مباشرة بواجهات الذكاء الاصطناعي عبر HTTPS، ويقرأ تلقائياً ملف .env أو .env.local الموجود بجانب ملف EXE أو داخل مجلد data/.env أو في %USERPROFILE%\\.bloodforge\\.env (يتم إرفاق قالب .env.example آمن بدون أي مفاتيح سرية).'
+              : 'Exported desktop binaries connect directly to AI Model APIs over HTTPS and automatically load .env / .env.local from next to the executable, data/.env, or ~/.bloodforge/.env (%USERPROFILE%\\.bloodforge\\.env). A sanitized .env.example template is bundled; no secrets are embedded.'}
+          </p>
+          {repo.aiRequirements.detectedEnvVars.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]" dir="ltr">
+              <span className="text-[#4338CA] dark:text-[#A5B4FC] font-medium">
+                {lang === 'ar' ? 'المتغيرات المطلوبة في .env:' : 'Required .env keys:'}
+              </span>
+              <code className="px-2 py-0.5 rounded bg-white/80 dark:bg-[#0E121A] border border-[#C7D2FE] dark:border-[#3730A3] font-mono text-[#1E1B4B] dark:text-[#E0E7FF]">
+                {repo.aiRequirements.detectedEnvVars.join(', ')}
+              </code>
+            </div>
+          )}
         </div>
       )}
 

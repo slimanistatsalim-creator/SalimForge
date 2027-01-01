@@ -26,6 +26,20 @@ export interface BuildLogLine {
   text: string;
 }
 
+export interface AiProviderInfo {
+  id: string;
+  name: string;
+  envVars: string[];
+  endpoint: string;
+}
+
+export interface AiRequirementsInfo {
+  usesAi: boolean;
+  providers: AiProviderInfo[];
+  detectedEnvVars: string[];
+  envExampleContent?: string;
+}
+
 export interface BuildResult {
   previewId: string;
   previewUrl: string;
@@ -34,6 +48,7 @@ export interface BuildResult {
   buildDurationMs: number;
   builtDir: string;
   hasFullStackBackend?: boolean;
+  aiRequirements?: AiRequirementsInfo;
 }
 
 export interface GitHubContentEntry {
@@ -89,6 +104,7 @@ export interface InspectedRepo {
   hasBuildScript?: boolean;
   embeddedFileCount?: number;
   hasFullStackBackend?: boolean;
+  aiRequirements?: AiRequirementsInfo;
   iframeAllowed?: boolean;
   webIconUrl?: string | null;
   detected: DetectedStack;
@@ -132,7 +148,7 @@ export interface HistoryRecord {
   fileCount: number;
 }
 
-export type AgentNetworkScope = 'github' | 'webUrl' | 'pages' | 'releases';
+export type AgentNetworkScope = 'github' | 'webUrl' | 'pages' | 'releases' | 'aiApis';
 
 export interface AgentNetworkPolicy {
   unrestricted: boolean;
@@ -140,6 +156,7 @@ export interface AgentNetworkPolicy {
   webUrl: boolean;
   pages: boolean;
   releases: boolean;
+  aiApis: boolean;
 }
 
 export type AgentTaskKind =

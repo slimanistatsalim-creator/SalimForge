@@ -109,6 +109,209 @@ function githubHeaders(): Record<string, string> {
   return headers;
 }
 
+interface AiProviderInfo {
+  id: string;
+  name: string;
+  envVars: string[];
+  endpoint: string;
+}
+
+interface AiRequirementsInfo {
+  usesAi: boolean;
+  providers: AiProviderInfo[];
+  detectedEnvVars: string[];
+  envExampleContent?: string;
+}
+
+const KNOWN_AI_PACKAGES: Array<{
+  pkgPrefix: string;
+  id: string;
+  name: string;
+  envVars: string[];
+  endpoint: string;
+}> = [
+  { pkgPrefix: '@google/genai', id: 'gemini', name: 'Google Gemini API', envVars: ['GEMINI_API_KEY'], endpoint: 'https://generativelanguage.googleapis.com' },
+  { pkgPrefix: '@google/generative-ai', id: 'gemini', name: 'Google Gemini API', envVars: ['GEMINI_API_KEY'], endpoint: 'https://generativelanguage.googleapis.com' },
+  { pkgPrefix: '@langchain/google-genai', id: 'gemini', name: 'Google Gemini API', envVars: ['GOOGLE_API_KEY', 'GEMINI_API_KEY'], endpoint: 'https://generativelanguage.googleapis.com' },
+  { pkgPrefix: 'openai', id: 'openai', name: 'OpenAI API', envVars: ['OPENAI_API_KEY'], endpoint: 'https://api.openai.com' },
+  { pkgPrefix: '@langchain/openai', id: 'openai', name: 'OpenAI API', envVars: ['OPENAI_API_KEY'], endpoint: 'https://api.openai.com' },
+  { pkgPrefix: '@anthropic-ai/sdk', id: 'anthropic', name: 'Anthropic Claude API', envVars: ['ANTHROPIC_API_KEY'], endpoint: 'https://api.anthropic.com' },
+  { pkgPrefix: 'groq-sdk', id: 'groq', name: 'Groq Cloud API', envVars: ['GROQ_API_KEY'], endpoint: 'https://api.groq.com' },
+  { pkgPrefix: '@mistralai/mistralai', id: 'mistral', name: 'Mistral AI API', envVars: ['MISTRAL_API_KEY'], endpoint: 'https://api.mistral.ai' },
+  { pkgPrefix: '@huggingface/inference', id: 'huggingface', name: 'Hugging Face Inference', envVars: ['HF_TOKEN'], endpoint: 'https://api-inference.huggingface.co' },
+  { pkgPrefix: 'ollama', id: 'ollama', name: 'Ollama Local AI', envVars: ['OLLAMA_HOST'], endpoint: 'http://127.0.0.1:11434' },
+];
+
+const KNOWN_AI_ENV_DEFS: Array<{
+  envVar: string;
+  id: string;
+  name: string;
+  endpoint: string;
+}> = [
+  { envVar: 'GEMINI_API_KEY', id: 'gemini', name: 'Google Gemini API', endpoint: 'https://generativelanguage.googleapis.com' },
+  { envVar: 'GOOGLE_API_KEY', id: 'gemini', name: 'Google Gemini API', endpoint: 'https://generativelanguage.googleapis.com' },
+  { envVar: 'OPENAI_API_KEY', id: 'openai', name: 'OpenAI API', endpoint: 'https://api.openai.com' },
+  { envVar: 'ANTHROPIC_API_KEY', id: 'anthropic', name: 'Anthropic Claude API', endpoint: 'https://api.anthropic.com' },
+  { envVar: 'NVIDIA_API_KEY', id: 'nvidia', name: 'NVIDIA NIM API', endpoint: 'https://integrate.api.nvidia.com' },
+  { envVar: 'OPENROUTER_API_KEY', id: 'openrouter', name: 'OpenRouter API', endpoint: 'https://openrouter.ai' },
+  { envVar: 'GROQ_API_KEY', id: 'groq', name: 'Groq Cloud API', endpoint: 'https://api.groq.com' },
+  { envVar: 'MISTRAL_API_KEY', id: 'mistral', name: 'Mistral AI API', endpoint: 'https://api.mistral.ai' },
+  { envVar: 'DEEPSEEK_API_KEY', id: 'deepseek', name: 'DeepSeek API', endpoint: 'https://api.deepseek.com' },
+  { envVar: 'XAI_API_KEY', id: 'xai', name: 'xAI Grok API', endpoint: 'https://api.x.ai' },
+  { envVar: 'TOGETHER_API_KEY', id: 'together', name: 'Together AI API', endpoint: 'https://api.together.xyz' },
+  { envVar: 'HF_TOKEN', id: 'huggingface', name: 'Hugging Face Inference', endpoint: 'https://api-inference.huggingface.co' },
+  { envVar: 'HUGGINGFACE_API_KEY', id: 'huggingface', name: 'Hugging Face Inference', endpoint: 'https://api-inference.huggingface.co' },
+  { envVar: 'OLLAMA_HOST', id: 'ollama', name: 'Ollama Local AI', endpoint: 'http://127.0.0.1:11434' },
+];
+
+function sanitizeEnvExampleText(raw: string): string {
+  const lines = raw.replace(/^\uFEFF/, '').split(/\r?\n/).slice(0, 120);
+  const out: string[] = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) {
+      out.push(line);
+      continue;
+    }
+    const m = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(trimmed);
+    if (!m) continue;
+    const key = m[1];
+    const val = m[2].replace(/^["']|["']$/g, '').trim();
+    const isSafePlaceholder =
+      !val ||
+      /^MY_[A-Z0-9_]+$/i.test(val) ||
+      /^YOUR_[A-Z0-9_]+$/i.test(val) ||
+      /^(REPLACE_ME|CHANGEME|PLACEHOLDER|<[^>]+>)$/i.test(val) ||
+      /^https?:\/\/localhost(?::\d+)?\/?$/i.test(val);
+    out.push(`${key}=${isSafePlaceholder ? `"${val}"` : '""'}`);
+  }
+  return out.join('\n').trim();
+}
+
+function detectAiRequirements(opts: {
+  pkgJson: Record<string, unknown> | null;
+  rawEnvExample?: string | null;
+  sourceSnippets?: string[];
+}): AiRequirementsInfo {
+  const providerMap = new Map<string, AiProviderInfo>();
+  const envVarsSet = new Set<string>();
+
+  const registerProvider = (id: string, name: string, envVars: string[], endpoint: string) => {
+    const existing = providerMap.get(id);
+    if (existing) {
+      for (const v of envVars) {
+        if (!existing.envVars.includes(v)) existing.envVars.push(v);
+      }
+    } else {
+      providerMap.set(id, { id, name, envVars: [...envVars], endpoint });
+    }
+    for (const v of envVars) envVarsSet.add(v);
+  };
+
+  const deps = opts.pkgJson
+    ? {
+        ...((opts.pkgJson.dependencies as Record<string, unknown>) || {}),
+        ...((opts.pkgJson.devDependencies as Record<string, unknown>) || {}),
+      }
+    : {};
+
+  for (const depName of Object.keys(deps)) {
+    for (const rule of KNOWN_AI_PACKAGES) {
+      if (depName === rule.pkgPrefix || depName.startsWith(`${rule.pkgPrefix}/`)) {
+        registerProvider(rule.id, rule.name, rule.envVars, rule.endpoint);
+      }
+    }
+  }
+
+  let envExampleContent = opts.rawEnvExample ? sanitizeEnvExampleText(opts.rawEnvExample) : '';
+  const corpus = [envExampleContent, ...(opts.sourceSnippets || [])].join('\n');
+  for (const def of KNOWN_AI_ENV_DEFS) {
+    if (new RegExp(`\\b${def.envVar}\\b`).test(corpus)) {
+      registerProvider(def.id, def.name, [def.envVar], def.endpoint);
+    }
+  }
+
+  const detectedEnvVars = [...envVarsSet];
+  if (!envExampleContent && detectedEnvVars.length > 0) {
+    envExampleContent = [
+      '# Place a copy of this file named ".env" next to the desktop executable (or in %USERPROFILE%\\.bloodforge\\.env)',
+      ...detectedEnvVars.map((k) => `${k}=""`),
+    ].join('\n');
+  }
+
+  return {
+    usesAi: providerMap.size > 0 || detectedEnvVars.length > 0,
+    providers: [...providerMap.values()],
+    detectedEnvVars,
+    envExampleContent: envExampleContent || undefined,
+  };
+}
+
+function scanWorkspaceAiRequirements(
+  rootDir: string,
+  pkgJson: Record<string, unknown> | null,
+): AiRequirementsInfo {
+  let rawEnvExample: string | null = null;
+  for (const name of ['.env.example', '.env.sample', '.env.template']) {
+    const p = path.join(rootDir, name);
+    if (fs.existsSync(p)) {
+      try {
+        rawEnvExample = fs.readFileSync(p, 'utf-8').slice(0, 64 * 1024);
+        break;
+      } catch {
+        // ignore unreadable env template
+      }
+    }
+  }
+
+  const sourceSnippets: string[] = [];
+  const serverCandidates = ['server.ts', 'server.js', 'server.mjs', 'server', 'src/server', 'api'];
+  const rootResolved = path.resolve(rootDir) + path.sep;
+  let scannedBytes = 0;
+  const walkSource = (targetPath: string, depth: number) => {
+    if (depth > 3 || scannedBytes >= 512 * 1024) return;
+    const resolved = path.resolve(targetPath);
+    if (!resolved.startsWith(rootResolved) && resolved !== path.resolve(rootDir)) return;
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(resolved);
+    } catch {
+      return;
+    }
+    if (st.isSymbolicLink()) return;
+    if (st.isFile()) {
+      if (/\.(ts|tsx|js|mjs|cjs|py)$/i.test(resolved) && st.size <= 256 * 1024) {
+        try {
+          const text = fs.readFileSync(resolved, 'utf-8');
+          scannedBytes += text.length;
+          sourceSnippets.push(text);
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
+    if (st.isDirectory()) {
+      let entries: fs.Dirent[] = [];
+      try {
+        entries = fs.readdirSync(resolved, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const e of entries) {
+        if (e.name === 'node_modules' || e.name.startsWith('.')) continue;
+        walkSource(path.join(resolved, e.name), depth + 1);
+      }
+    }
+  };
+  for (const rel of serverCandidates) {
+    const p = path.join(rootDir, rel);
+    if (fs.existsSync(p)) walkSource(p, 0);
+  }
+
+  return detectAiRequirements({ pkgJson, rawEnvExample, sourceSnippets });
+}
+
 interface GitHubContentEntry {
   name: string;
   path: string;
@@ -129,6 +332,7 @@ function detectStack(
   contents: GitHubContentEntry[],
   primaryLanguage: string | null,
   pkgJson: Record<string, unknown> | null,
+  usesAi = false,
 ): DetectedStack {
   const names = new Set(contents.map((c) => c.name.toLowerCase()));
   const deps = pkgJson
@@ -138,6 +342,13 @@ function detectStack(
       }
     : {};
   const scripts = (pkgJson?.scripts as Record<string, unknown>) || {};
+  const appendAiCaps = (caps: string[]) => {
+    if (!usesAi) return caps;
+    const next = [...caps];
+    if (!next.includes('.Net')) next.push('.Net');
+    if (!next.includes('.Env')) next.push('.Env');
+    return next;
+  };
 
   if (names.has('package.blood') || names.has('workspace.blood') || primaryLanguage?.toLowerCase() === 'blood') {
     return {
@@ -146,7 +357,7 @@ function detectStack(
       entryHint: names.has('package.blood') ? 'package.blood' : 'src/main.blood',
       buildCommand: 'blood build --target x86_64-pc-windows-msvc --release',
       runStrategy: 'native_ui',
-      recommendedCaps: ['.Fs', '.Stdio'],
+      recommendedCaps: appendAiCaps(['.Fs', '.Stdio']),
     };
   }
 
@@ -161,19 +372,18 @@ function detectStack(
       entryHint: names.has('index.html') ? 'index.html' : 'src/main.tsx',
       buildCommand: hasBuild ? 'npm run build' : 'npx vite build',
       runStrategy: 'webview_bundle',
-      recommendedCaps: ['.Fs', '.Net', '.Clipboard'],
+      recommendedCaps: appendAiCaps(['.Fs', '.Net', '.Clipboard']),
     };
   }
 
   if (names.has('package.json')) {
-    const hasStart = typeof scripts.start === 'string';
     return {
       kind: 'node',
       label: 'Node.js Service / CLI',
       entryHint: typeof pkgJson?.main === 'string' ? String(pkgJson.main) : 'package.json',
       buildCommand: typeof scripts.build === 'string' ? 'npm run build' : 'npm install --omit=dev',
       runStrategy: 'process_supervisor',
-      recommendedCaps: ['.Fs', '.Net', '.Proc', '.Stdio', '.Env'],
+      recommendedCaps: appendAiCaps(['.Fs', '.Net', '.Proc', '.Stdio', '.Env']),
     };
   }
 
@@ -184,7 +394,7 @@ function detectStack(
       entryHint: 'Cargo.toml',
       buildCommand: 'cargo build --release --target x86_64-pc-windows-msvc',
       runStrategy: 'process_supervisor',
-      recommendedCaps: ['.Fs', '.Proc', '.Stdio'],
+      recommendedCaps: appendAiCaps(['.Fs', '.Proc', '.Stdio']),
     };
   }
 
@@ -195,7 +405,7 @@ function detectStack(
       entryHint: names.has('pyproject.toml') ? 'pyproject.toml' : 'requirements.txt',
       buildCommand: 'py -m pip install -r requirements.txt',
       runStrategy: 'process_supervisor',
-      recommendedCaps: ['.Fs', '.Net', '.Proc', '.Stdio', '.Env'],
+      recommendedCaps: appendAiCaps(['.Fs', '.Net', '.Proc', '.Stdio', '.Env']),
     };
   }
 
@@ -206,7 +416,7 @@ function detectStack(
       entryHint: 'go.mod',
       buildCommand: 'go build -o dist/app.exe .',
       runStrategy: 'process_supervisor',
-      recommendedCaps: ['.Fs', '.Net', '.Proc', '.Stdio'],
+      recommendedCaps: appendAiCaps(['.Fs', '.Net', '.Proc', '.Stdio']),
     };
   }
 
@@ -218,7 +428,7 @@ function detectStack(
       entryHint: proj?.name ?? 'app.csproj',
       buildCommand: 'dotnet publish -c Release -r win-x64 --self-contained',
       runStrategy: 'process_supervisor',
-      recommendedCaps: ['.Fs', '.Proc', '.Stdio'],
+      recommendedCaps: appendAiCaps(['.Fs', '.Proc', '.Stdio']),
     };
   }
 
@@ -229,7 +439,7 @@ function detectStack(
       entryHint: 'index.html',
       buildCommand: 'xcopy /E /I . dist\\web',
       runStrategy: 'webview_bundle',
-      recommendedCaps: ['.Fs', '.Clipboard'],
+      recommendedCaps: appendAiCaps(['.Fs', '.Clipboard']),
     };
   }
 
@@ -239,7 +449,7 @@ function detectStack(
     entryHint: contents.find((c) => c.type === 'file')?.name ?? 'README.md',
     buildCommand: 'blood check && blood build --target x86_64-pc-windows-msvc',
     runStrategy: 'native_ui',
-    recommendedCaps: ['.Fs', '.Net', '.Stdio'],
+    recommendedCaps: appendAiCaps(['.Fs', '.Net', '.Stdio']),
   };
 }
 
@@ -272,6 +482,8 @@ interface PreviewSession {
   cachedHtml?: Map<string, { raw: Buffer; gzip: Buffer }>;
   serverBundle?: Buffer;
   serverEntry?: string;
+  serverRuntimeAssets?: Map<string, Buffer>;
+  aiRequirements?: AiRequirementsInfo;
 }
 
 const previewSessions = new Map<string, PreviewSession>();
@@ -640,19 +852,137 @@ function isSafeHttpUrl(raw: unknown): string | null {
   }
 }
 
-const FULLSTACK_EXTERNAL_FLAGS = [
-  '--external=vite',
-  '--external=esbuild',
-  '--external=lightningcss',
-  '--external=@tailwindcss/vite',
-  '--external=@vitejs/plugin-react',
-  '--external=tsx',
+const FULLSTACK_DEV_STUB_PKGS = [
+  'vite',
+  'esbuild',
+  'lightningcss',
+  '@tailwindcss/vite',
+  '@vitejs/plugin-react',
+  '@vitejs/plugin-react-swc',
+  'tsx',
 ];
+
+const FULLSTACK_EXTERNAL_FLAGS = FULLSTACK_DEV_STUB_PKGS.map((p) => `--external=${p}`);
+
+function writeDevToolStubs(targetDir: string) {
+  const stubCode = `const noop = function () { return {}; };
+const proxy = new Proxy(noop, {
+  get(_t, k) {
+    if (k === "__esModule") return true;
+    if (k === "default") return proxy;
+    return noop;
+  },
+});
+module.exports = proxy;
+`;
+  for (const pkg of FULLSTACK_DEV_STUB_PKGS) {
+    const pkgDir = path.join(targetDir, 'node_modules', ...pkg.split('/'));
+    fs.mkdirSync(pkgDir, { recursive: true });
+    fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ name: pkg, version: '0.0.0-stub', main: 'index.js' }));
+    fs.writeFileSync(path.join(pkgDir, 'index.js'), stubCode);
+  }
+}
+
+function collectBackendRuntimeAssets(
+  rootDir: string,
+  bundleText: string,
+): Map<string, Buffer> {
+  const assets = new Map<string, Buffer>();
+  const nmRoot = path.join(rootDir, 'node_modules');
+  if (!fs.existsSync(nmRoot)) return assets;
+
+  const SKIP_DIRS = new Set([
+    '.bin',
+    '.cache',
+    'vite',
+    'esbuild',
+    'rolldown',
+    'rollup',
+    '@rollup',
+    'lightningcss',
+    'tailwindcss',
+    '@tailwindcss',
+    'typescript',
+    'sass',
+    'postcss',
+    '@swc',
+    'oxc',
+    'terser',
+    'eslint',
+    'prettier',
+    'vitest',
+    'jest',
+    'playwright',
+    'puppeteer',
+    '@types',
+    '@vitejs',
+    'autoprefixer',
+  ]);
+  const RUNTIME_WASM_PKGS = new Set([
+    'sql.js',
+    '@libsql',
+    'tiktoken',
+    'yoga-wasm-web',
+    '@resvg',
+    'pdfjs-dist',
+    'wa-sqlite',
+  ]);
+
+  const MAX_SINGLE = 6 * 1024 * 1024;
+  const MAX_TOTAL = 8 * 1024 * 1024;
+  const MAX_FILES = 20;
+  let totalBytes = 0;
+
+  const walk = (dir: string, relBase: string, depth: number) => {
+    if (depth > 5 || assets.size >= MAX_FILES || totalBytes >= MAX_TOTAL) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (assets.size >= MAX_FILES || totalBytes >= MAX_TOTAL) break;
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        if (SKIP_DIRS.has(entry.name)) continue;
+        walk(
+          path.join(dir, entry.name),
+          relBase ? `${relBase}/${entry.name}` : entry.name,
+          depth + 1,
+        );
+      } else if (entry.isFile() && /\.wasm$/i.test(entry.name)) {
+        const full = path.join(dir, entry.name);
+        try {
+          const stat = fs.statSync(full);
+          if (stat.size <= 0 || stat.size > MAX_SINGLE || totalBytes + stat.size > MAX_TOTAL) continue;
+          const relInNm = relBase ? `${relBase}/${entry.name}` : entry.name;
+          const parts = relInNm.split('/');
+          const pkgName = parts[0]?.startsWith('@') && parts[1] ? `${parts[0]}/${parts[1]}` : parts[0] || '';
+          const baseName = entry.name;
+          const referenced =
+            RUNTIME_WASM_PKGS.has(pkgName) ||
+            bundleText.includes(baseName) ||
+            (pkgName.length >= 3 && bundleText.includes(pkgName));
+          if (!referenced) continue;
+          const buf = fs.readFileSync(full);
+          assets.set(`node_modules/${relInNm}`, buf);
+          totalBytes += buf.length;
+        } catch {
+          // ignore unreadable runtime asset
+        }
+      }
+    }
+  };
+
+  walk(nmRoot, '', 0);
+  return assets;
+}
 
 async function tryBundleRepoServer(
   rootDir: string,
   pushLog?: (level: 'info' | 'stdout' | 'stderr' | 'success' | 'error', text: string) => void,
-): Promise<{ entry: string; bundle: Buffer } | null> {
+): Promise<{ entry: string; bundle: Buffer; runtimeAssets: Map<string, Buffer> } | null> {
   const candidates = [
     'server.ts',
     'server.js',
@@ -707,8 +1037,11 @@ async function tryBundleRepoServer(
       return null;
     }
     const bundle = fs.readFileSync(outFile);
-    pushLog?.('success', `Full-stack backend bundled (${chosenEntry}, ${(bundle.length / 1024).toFixed(0)} KB). Desktop exports will run API routes locally.`);
-    return { entry: chosenEntry, bundle };
+    const runtimeAssets = collectBackendRuntimeAssets(rootDir, bundle.toString('utf-8'));
+    const rtNote =
+      runtimeAssets.size > 0 ? ` + ${runtimeAssets.size} runtime WASM asset(s)` : '';
+    pushLog?.('success', `Full-stack backend bundled (${chosenEntry}, ${(bundle.length / 1024).toFixed(0)} KB${rtNote}). Desktop exports will run API routes locally.`);
+    return { entry: chosenEntry, bundle, runtimeAssets };
   } catch (err) {
     const msg = err instanceof Error ? err.message.slice(0, 160) : 'bundle failed';
     pushLog?.('info', `Could not embed backend server (${chosenEntry}): ${msg}. Continuing with static frontend bundle.`);
@@ -728,8 +1061,12 @@ function buildWindowsLauncherCode(opts: {
   repoUrl: string;
   hasEmbeddedAssets: boolean;
   hasServerBundle?: boolean;
+  hasRuntimeAssets?: boolean;
+  aiEnvVars?: string[];
+  envExampleContent?: string;
 }): string {
   const hasServerBundle = Boolean(opts.hasServerBundle);
+  const hasRuntimeAssets = Boolean(opts.hasRuntimeAssets);
   const cfgJson = JSON.stringify({
     appTitle: opts.appTitle,
     packageName: opts.packageName,
@@ -740,20 +1077,135 @@ function buildWindowsLauncherCode(opts: {
     repoUrl: opts.repoUrl,
     hasEmbeddedAssets: opts.hasEmbeddedAssets,
     hasServerBundle,
+    hasRuntimeAssets,
+    aiEnvVars: opts.aiEnvVars || [],
+    envExampleContent: opts.envExampleContent || '',
   });
 
   const assetsImport = opts.hasEmbeddedAssets
     ? `import EMBEDDED_ASSETS from "./embedded_assets.json";`
     : `const EMBEDDED_ASSETS: Record<string, { mime: string; b64: string }> = {};`;
+  const runtimeImport = hasRuntimeAssets
+    ? `import EMBEDDED_RUNTIME_ASSETS from "./embedded_runtime.json";`
+    : `const EMBEDDED_RUNTIME_ASSETS: Record<string, string> = {};`;
 
   return `// Compiled by BloodForge into a native desktop executable
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import https from "node:https";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 ${assetsImport}
+${runtimeImport}
 
 const CONFIG = ${cfgJson};
+
+function isPlaceholderEnvVal(val: string): boolean {
+  const v = val.trim();
+  return (
+    !v ||
+    /^MY_[A-Z0-9_]+$/i.test(v) ||
+    /^YOUR_[A-Z0-9_]+$/i.test(v) ||
+    /^(REPLACE_ME|CHANGEME|PLACEHOLDER|<[^>]+>)$/i.test(v)
+  );
+}
+
+function loadDesktopEnvFiles(dataDir: string) {
+  const exeDir = path.dirname(process.execPath);
+  const homeDir = os.homedir();
+  const sharedBfDir = homeDir ? path.join(homeDir, ".bloodforge") : "";
+  const appBfDir = homeDir ? path.join(homeDir, ".bloodforge", CONFIG.packageName) : "";
+  const candidates = [
+    path.join(exeDir, ".env.local"),
+    path.join(exeDir, ".env"),
+    path.join(exeDir, ".env.txt"),
+    path.join(exeDir, "env.txt"),
+    path.join(dataDir, ".env.local"),
+    path.join(dataDir, ".env"),
+    path.join(dataDir, ".env.txt"),
+    appBfDir ? path.join(appBfDir, ".env") : "",
+    appBfDir ? path.join(appBfDir, ".env.txt") : "",
+    sharedBfDir ? path.join(sharedBfDir, ".env") : "",
+    sharedBfDir ? path.join(sharedBfDir, ".env.txt") : "",
+    homeDir ? path.join(homeDir, ".env") : "",
+  ].filter(Boolean);
+
+  // Strip placeholder defaults inherited from build environment
+  for (const [k, v] of Object.entries(process.env)) {
+    if (typeof v === "string" && isPlaceholderEnvVal(v)) {
+      delete process.env[k];
+    }
+  }
+
+  const loadedFiles: string[] = [];
+  const loadedKeys: string[] = [];
+  for (const envPath of candidates) {
+    if (!existsSync(envPath)) continue;
+    try {
+      const raw = readFileSync(envPath, "utf-8").replace(/^\\uFEFF/, "");
+      let fileLoaded = false;
+      for (const rawLine of raw.split(/\\r?\\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith("#")) continue;
+        const m = /^(?:export\\s+)?([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*(.*)$/.exec(line);
+        if (!m) continue;
+        const key = m[1];
+        let val = m[2].trim();
+        if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+          val = val.slice(1, -1);
+          if (m[2].trim().startsWith('"')) val = val.replace(/\\\\n/g, "\\n");
+        } else {
+          const hashIdx = val.indexOf(" #");
+          if (hashIdx !== -1) val = val.slice(0, hashIdx).trim();
+        }
+        if (isPlaceholderEnvVal(val)) continue;
+        const existing = process.env[key];
+        if (existing && !isPlaceholderEnvVal(existing)) continue;
+        process.env[key] = val;
+        loadedKeys.push(key);
+        fileLoaded = true;
+      }
+      if (fileLoaded) loadedFiles.push(envPath);
+    } catch {}
+  }
+
+  // Sync common Google Gemini key aliases so SDK & custom routes both find the key
+  if (process.env.GEMINI_API_KEY && !process.env.GOOGLE_API_KEY) {
+    process.env.GOOGLE_API_KEY = process.env.GEMINI_API_KEY;
+  } else if (process.env.GOOGLE_API_KEY && !process.env.GEMINI_API_KEY) {
+    process.env.GEMINI_API_KEY = process.env.GOOGLE_API_KEY;
+  }
+
+  if (CONFIG.envExampleContent) {
+    const exampleDest = path.join(dataDir, ".env.example");
+    if (!existsSync(exampleDest)) {
+      try { writeFileSync(exampleDest, CONFIG.envExampleContent + "\\n", "utf-8"); } catch {}
+    }
+    if (sharedBfDir) {
+      try {
+        mkdirSync(sharedBfDir, { recursive: true });
+        const sharedExDest = path.join(sharedBfDir, ".env.example");
+        if (!existsSync(sharedExDest)) {
+          writeFileSync(sharedExDest, CONFIG.envExampleContent + "\\n", "utf-8");
+        }
+      } catch {}
+    }
+  }
+
+  if (loadedFiles.length > 0) {
+    writeLog(dataDir, "Loaded .env from: " + loadedFiles.join(", ") + " (keys: " + [...new Set(loadedKeys)].join(", ") + ")");
+  } else if (CONFIG.aiEnvVars.length > 0) {
+    const active = CONFIG.aiEnvVars.filter((k: string) => Boolean(process.env[k] && !isPlaceholderEnvVal(String(process.env[k]))));
+    if (active.length === 0) {
+      writeLog(
+        dataDir,
+        "AI API keys not configured yet (" + CONFIG.aiEnvVars.join(", ") + "). Place a .env file next to " +
+          path.basename(process.execPath) + " or at " + path.join(homeDir || dataDir, ".bloodforge", ".env"),
+      );
+    }
+  }
+}
 
 function writeLog(dataDir: string, msg: string) {
   try {
@@ -857,6 +1309,22 @@ function extractEmbeddedAssets(distDir: string) {
   }
 }
 
+function extractRuntimeAssets(dataDir: string) {
+  const resolvedRoot = path.resolve(dataDir) + path.sep;
+  const rootCmp = process.platform === "win32" ? resolvedRoot.toLowerCase() : resolvedRoot;
+  for (const [rawRel, b64] of Object.entries(EMBEDDED_RUNTIME_ASSETS)) {
+    const cleanRel = rawRel.replace(/\\\\/g, "/").replace(/^\\/+/, "");
+    if (!cleanRel || cleanRel.split("/").includes("..")) continue;
+    const outPath = path.resolve(dataDir, cleanRel);
+    const outCmp = process.platform === "win32" ? outPath.toLowerCase() : outPath;
+    if (!outCmp.startsWith(rootCmp)) continue;
+    try {
+      mkdirSync(path.dirname(outPath), { recursive: true });
+      writeFileSync(outPath, Buffer.from(b64, "base64"));
+    } catch {}
+  }
+}
+
 function errorHtml(title: string, detail: string): string {
   const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   return \`<!doctype html>
@@ -866,9 +1334,10 @@ function errorHtml(title: string, detail: string): string {
 </head><body><div class="card"><h1>\${esc(title)}</h1><pre>\${esc(detail)}</pre></div></body></html>\`;
 }
 
-async function waitForServerReady(baseUrl: string, timeoutMs = 20000): Promise<boolean> {
+async function waitForServerReady(baseUrl: string, timeoutMs = 20000, hasFailed?: () => boolean): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    if (hasFailed && hasFailed()) return false;
     try {
       const r = await fetch(baseUrl + "api/health", { cache: "no-store" });
       if (r.status >= 200 && r.status < 500) return true;
@@ -900,26 +1369,127 @@ async function main() {
       (globalThis as Record<string, unknown>).__BF_EMBEDDED_ASSETS__ = EMBEDDED_ASSETS;
       extractEmbeddedAssets(distDir);
     }
+    if (CONFIG.hasRuntimeAssets) {
+      extractRuntimeAssets(dataDir);
+    }
     const apiPort = await resolveFreePort();
     process.env.NODE_ENV = "production";
     process.env.PORT = String(apiPort);
     process.env.HOST = "127.0.0.1";
     process.env.BF_HOST = "127.0.0.1";
     process.env.BF_DIST_DIR = distDir;
+    loadDesktopEnvFiles(dataDir);
     try {
       process.chdir(dataDir);
     } catch {}
 
+    // Redirect third-party hardcoded server ports (e.g. listen(3000, '0.0.0.0')) onto
+    // our local loopback apiPort so ports never collide or trigger Windows Firewall prompts.
+    // Note: in Bun, Express/http.createServer uses http.Server.prototype.listen directly rather than net.Server.
+    let backendPortClaimed = false;
+    const patchListen = (proto: { listen?: (...args: unknown[]) => unknown } | undefined) => {
+      if (!proto || typeof proto.listen !== "function") return () => {};
+      const orig = proto.listen;
+      proto.listen = function (this: unknown, ...args: unknown[]) {
+        if (!backendPortClaimed && args.length > 0) {
+          const first = args[0];
+          if (typeof first === "object" && first !== null && !("path" in (first as Record<string, unknown>))) {
+            const opts = first as Record<string, unknown>;
+            const reqPort = Number(opts.port);
+            if (Number.isFinite(reqPort) && reqPort > 0) {
+              backendPortClaimed = true;
+              return orig.apply(this, [{ ...opts, port: apiPort, host: "127.0.0.1" }, ...args.slice(1)]);
+            }
+          } else if (typeof first === "number" || (typeof first === "string" && /^\\d+$/.test(first))) {
+            const reqPort = Number(first);
+            if (reqPort > 0) {
+              backendPortClaimed = true;
+              const nextArgs = [...args];
+              nextArgs[0] = apiPort;
+              if (typeof nextArgs[1] === "string") {
+                nextArgs[1] = "127.0.0.1";
+              } else {
+                nextArgs.splice(1, 0, "127.0.0.1");
+              }
+              return orig.apply(this, nextArgs);
+            }
+          }
+        }
+        return orig.apply(this, args);
+      };
+      return () => {
+        proto.listen = orig;
+      };
+    };
+    const restoreNetListen = patchListen(net.Server.prototype as unknown as { listen?: (...args: unknown[]) => unknown });
+    const restoreHttpListen = patchListen(http.Server.prototype as unknown as { listen?: (...args: unknown[]) => unknown });
+    const restoreHttpsListen = patchListen(https.Server.prototype as unknown as { listen?: (...args: unknown[]) => unknown });
+
+    const origBunServe = Bun.serve.bind(Bun);
+    (Bun as unknown as Record<string, unknown>).serve = ((serveOpts: Record<string, unknown>, ...rest: unknown[]) => {
+      if (
+        !backendPortClaimed &&
+        serveOpts &&
+        typeof serveOpts === "object" &&
+        !("unix" in serveOpts) &&
+        Number(serveOpts.port) > 0
+      ) {
+        backendPortClaimed = true;
+        return origBunServe({ ...serveOpts, port: apiPort, hostname: "127.0.0.1" } as any, ...(rest as []));
+      }
+      return origBunServe(serveOpts as any, ...(rest as []));
+    }) as typeof Bun.serve;
+
     let startupError: string | null = null;
+    let bootFinished = false;
+    const origProcessExit = process.exit.bind(process);
+    const onBootRejection = (reason: unknown) => {
+      if (!bootFinished && !startupError) {
+        startupError = reason instanceof Error ? reason.stack || reason.message : String(reason);
+        writeLog(dataDir, "Server async rejection: " + startupError);
+      }
+    };
+    const onBootException = (err: unknown) => {
+      if (!bootFinished && !startupError) {
+        startupError = err instanceof Error ? err.stack || err.message : String(err);
+        writeLog(dataDir, "Server uncaught exception: " + startupError);
+      }
+    };
+    process.on("unhandledRejection", onBootRejection);
+    process.on("uncaughtException", onBootException);
+    process.exit = ((code?: number) => {
+      if (!bootFinished) {
+        if (!startupError) {
+          startupError = "Embedded server exited during startup (code " + (code ?? 0) + ").";
+          writeLog(dataDir, startupError);
+        }
+        throw new Error(startupError);
+      }
+      return origProcessExit(code);
+    }) as typeof process.exit;
+
     try {
       ${hasServerBundle ? `await import("./server_bundle.js");` : ``}
     } catch (err) {
-      startupError = err instanceof Error ? err.stack || err.message : String(err);
-      writeLog(dataDir, "Server import failed: " + startupError);
+      if (!startupError) {
+        startupError = err instanceof Error ? err.stack || err.message : String(err);
+        writeLog(dataDir, "Server import failed: " + startupError);
+      }
     }
 
     const apiOrigin = \`http://127.0.0.1:\${apiPort}\`;
-    const ready = startupError ? false : await waitForServerReady(apiOrigin + "/", 20000);
+    const ready = startupError
+      ? false
+      : await waitForServerReady(apiOrigin + "/", 20000, () => Boolean(startupError));
+    bootFinished = true;
+    process.exit = origProcessExit;
+    process.off("unhandledRejection", onBootRejection);
+    process.off("uncaughtException", onBootException);
+    restoreHttpListen();
+    restoreHttpsListen();
+    restoreNetListen();
+    (Bun as unknown as Record<string, unknown>).serve = origBunServe;
+
     if (!ready) {
       const msg = startupError || "Embedded server did not respond on 127.0.0.1:" + apiPort + " within 20 seconds.";
       writeLog(dataDir, "Fallback error server: " + msg);
@@ -989,6 +1559,30 @@ async function main() {
                 outHeaders.delete("content-encoding");
                 outHeaders.delete("content-length");
               }
+              const ct = (outHeaders.get("content-type") || "").toLowerCase();
+              if (upstream.status >= 400 && ct.includes("application/json")) {
+                const rawText = await upstream.text();
+                let finalBody = rawText;
+                try {
+                  const parsed = JSON.parse(rawText) as { error?: unknown };
+                  if (
+                    parsed &&
+                    typeof parsed.error === "string" &&
+                    (/Settings\\s*>\\s*Secrets/i.test(parsed.error) || /_[A-Z]*KEY\\b/i.test(parsed.error))
+                  ) {
+                    const envTarget = path.join(path.dirname(process.execPath), ".env");
+                    const sharedTarget = path.join(os.homedir() || dataDir, ".bloodforge", ".env");
+                    parsed.error = parsed.error.replace(/configured in Settings\\s*>\\s*Secrets\\.?/gi, "in a desktop .env file.") +
+                      " Add the key to " + envTarget + " or " + sharedTarget + " and restart the app.";
+                    finalBody = JSON.stringify(parsed);
+                    outHeaders.delete("content-length");
+                  }
+                } catch {}
+                return new Response(method === "HEAD" ? null : finalBody, {
+                  status: upstream.status,
+                  headers: outHeaders,
+                });
+              }
               return new Response(method === "HEAD" ? null : upstream.body, {
                 status: upstream.status,
                 headers: outHeaders,
@@ -1028,6 +1622,7 @@ async function main() {
         },
       });
       targetUrl = \`http://127.0.0.1:\${server.port}/\`;
+      writeLog(dataDir, "Desktop server listening on " + targetUrl);
     }
   } else if (!targetUrl || CONFIG.hasEmbeddedAssets) {
     server = Bun.serve({
@@ -1413,7 +2008,7 @@ function extractAttr(attrs: string, name: string): string | null {
   return m[1] ?? m[2] ?? m[3] ?? '';
 }
 
-function inlinePreviewHtmlAssets(html: string, session: PreviewSession, htmlRelPath: string): string {
+function inlinePreviewHtmlAssets(html: string, session: PreviewSession, htmlRelPath: string, sessionId: string): string {
   const MAX_TOTAL_INLINE = 12 * 1024 * 1024;
   const MAX_SINGLE_BINARY = 512 * 1024;
   let totalInlined = 0;
@@ -1421,10 +2016,19 @@ function inlinePreviewHtmlAssets(html: string, session: PreviewSession, htmlRelP
 
   const moduleDataUriCache = new Map<string, string | null>();
   let moduleCount = 0;
-  const MAX_INLINE_MODULES = 40;
+  const MAX_INLINE_MODULES = 60;
 
   const STATIC_FROM_RE = /(\b(?:import|export)\s+(?:[^;"'\n]{1,180}?\s+from\s+))["'](\.\.?\/[^"']+\.(?:m?js|cjs))["']/g;
   const BARE_SIDE_EFFECT_RE = /(\bimport\s+)["'](\.\.?\/[^"']+\.(?:m?js|cjs))["']/g;
+  const DYNAMIC_IMPORT_RE = /(\bimport\s*\(\s*)(["'`])(\.\.?\/[^"'`\n]+\.(?:m?js|cjs))\2(\s*\))/g;
+
+  const rewriteImportMeta = (js: string): string =>
+    js
+      .replace(
+        /\bimport\.meta\.resolve\b/g,
+        '((u)=>new URL(u,globalThis.document?.baseURI||globalThis.location?.href).href)',
+      )
+      .replace(/\bimport\.meta\.url\b/g, '(globalThis.document?.baseURI||globalThis.location?.href)');
 
   const resolveModuleToDataUri = (assetKey: string, stack: Set<string>): string | null => {
     if (moduleDataUriCache.has(assetKey)) return moduleDataUriCache.get(assetKey) ?? null;
@@ -1450,8 +2054,18 @@ function inlinePreviewHtmlAssets(html: string, session: PreviewSession, htmlRelP
       return `${prefix}"${dataUri}"`;
     };
 
+    const rewriteDynSpec = (full: string, prefix: string, _q: string, spec: string, suffix: string): string => {
+      const depKey = normalizePreviewAssetKey(spec, modDir);
+      if (!depKey || !session.files.has(depKey)) return full;
+      const dataUri = resolveModuleToDataUri(depKey, stack);
+      if (dataUri) return `${prefix}"${dataUri}"${suffix}`;
+      return `${prefix}"/preview/${sessionId}/${depKey}"${suffix}`;
+    };
+
     code = code.replace(STATIC_FROM_RE, rewriteSpec);
     code = code.replace(BARE_SIDE_EFFECT_RE, rewriteSpec);
+    code = code.replace(DYNAMIC_IMPORT_RE, rewriteDynSpec);
+    code = rewriteImportMeta(code);
     stack.delete(assetKey);
 
     if (!ok) {
@@ -1505,7 +2119,7 @@ function inlinePreviewHtmlAssets(html: string, session: PreviewSession, htmlRelP
     return full;
   });
 
-  // 2) Inline local <script ... src="..."></script> (both classic and ES module)
+  // 2) Inline local <script ... src="..."></script> via data: URIs so raw JS never collides with HTML parsing
   out = out.replace(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi, (full, attrs: string) => {
     const src = extractAttr(attrs, 'src');
     if (!src) return full;
@@ -1520,7 +2134,7 @@ function inlinePreviewHtmlAssets(html: string, session: PreviewSession, htmlRelP
     let code = buf.toString('utf-8');
 
     if (isModule) {
-      // Rewrite static relative imports to data: URIs so multi-chunk Vite bundles boot with zero cookieless fetches
+      // Rewrite static and dynamic relative imports to data: URIs so multi-chunk Vite bundles boot with zero cookieless fetches
       let ok = true;
       const stack = new Set<string>([key]);
       const rewriteEntrySpec = (mFull: string, prefix: string, spec: string): string => {
@@ -1534,16 +2148,29 @@ function inlinePreviewHtmlAssets(html: string, session: PreviewSession, htmlRelP
         }
         return `${prefix}"${uri}"`;
       };
+      const rewriteEntryDynSpec = (mFull: string, prefix: string, _q: string, spec: string, suffix: string): string => {
+        const depKey = normalizePreviewAssetKey(spec, modDir);
+        if (!depKey || !session.files.has(depKey)) return mFull;
+        const uri = resolveModuleToDataUri(depKey, stack);
+        if (uri) return `${prefix}"${uri}"${suffix}`;
+        return `${prefix}"/preview/${sessionId}/${depKey}"${suffix}`;
+      };
       const rewritten = code
         .replace(STATIC_FROM_RE, rewriteEntrySpec)
-        .replace(BARE_SIDE_EFFECT_RE, rewriteEntrySpec);
+        .replace(BARE_SIDE_EFFECT_RE, rewriteEntrySpec)
+        .replace(DYNAMIC_IMPORT_RE, rewriteEntryDynSpec);
       if (!ok) return full;
-      code = rewritten;
+      code = rewriteImportMeta(rewritten);
     }
 
-    totalInlined += Buffer.byteLength(code, 'utf-8');
-    const safeJs = escapeInlineScript(code);
+    const encoded = Buffer.from(code, 'utf-8');
+    totalInlined += encoded.length;
     const typePart = typeAttr ? ` type="${typeAttr}"` : '';
+    const dataUri = `data:text/javascript;base64,${encoded.toString('base64')}`;
+    if (encoded.length <= MAX_TOTAL_INLINE) {
+      return `<script${typePart} src="${dataUri}"></script>`;
+    }
+    const safeJs = escapeInlineScript(code);
     return `<script${typePart}>${safeJs}</script>`;
   });
 
@@ -1635,12 +2262,12 @@ app.get('/preview/:sessionId/*', (req: Request, res: Response) => {
     );
     let cached = session.cachedHtml?.get(servedPath);
     if (!cached) {
-      const inlined = inlinePreviewHtmlAssets(fileBuf.toString('utf-8'), session, servedPath);
+      const inlined = inlinePreviewHtmlAssets(fileBuf.toString('utf-8'), session, servedPath, sessionId);
       const htmlWithShim = injectPreviewHtmlShim(inlined, sessionId);
       const raw = Buffer.from(htmlWithShim, 'utf-8');
       const gzip = raw.length > 32 * 1024 ? zlib.gzipSync(raw, { level: 5 }) : raw;
       cached = { raw, gzip };
-      if (raw.length <= 10 * 1024 * 1024) {
+      if (raw.length <= 16 * 1024 * 1024) {
         if (!session.cachedHtml) session.cachedHtml = new Map();
         session.cachedHtml.set(servedPath, cached);
       }
@@ -1919,6 +2546,7 @@ app.post('/api/agent/check-connectivity', async (req: Request, res: Response) =>
     webUrl?: boolean;
     pages?: boolean;
     releases?: boolean;
+    aiApis?: boolean;
   };
   const rawWebUrl = typeof req.body?.webUrl === 'string' ? req.body.webUrl.trim() : '';
   const rawCustomUrls = Array.isArray(req.body?.customUrls)
@@ -1929,7 +2557,7 @@ app.post('/api/agent/check-connectivity', async (req: Request, res: Response) =>
     : [];
 
   const results: Array<{
-    scope: 'github' | 'webUrl' | 'pages' | 'releases' | 'custom';
+    scope: 'github' | 'webUrl' | 'pages' | 'releases' | 'aiApis' | 'custom';
     target: string;
     reachable: boolean;
     status: number | null;
@@ -1938,7 +2566,7 @@ app.post('/api/agent/check-connectivity', async (req: Request, res: Response) =>
   }> = [];
 
   const checkEndpoint = async (
-    scope: 'github' | 'webUrl' | 'pages' | 'releases' | 'custom',
+    scope: 'github' | 'webUrl' | 'pages' | 'releases' | 'aiApis' | 'custom',
     target: string,
     opts?: { headers?: Record<string, string>; method?: 'GET' | 'HEAD'; validateSsrf?: boolean },
   ) => {
@@ -1996,6 +2624,15 @@ app.post('/api/agent/check-connectivity', async (req: Request, res: Response) =>
   }
   if (unrestricted || scopes.releases) {
     tasks.push(checkEndpoint('releases', 'https://uploads.github.com/', { method: 'HEAD' }));
+  }
+  if (unrestricted || scopes.aiApis) {
+    tasks.push(
+      checkEndpoint('aiApis', 'https://generativelanguage.googleapis.com/', { method: 'HEAD' }),
+      checkEndpoint('aiApis', 'https://api.openai.com/', { method: 'HEAD' }),
+      checkEndpoint('aiApis', 'https://api.anthropic.com/', { method: 'HEAD' }),
+      checkEndpoint('aiApis', 'https://openrouter.ai/api/v1/models', { method: 'HEAD' }),
+      checkEndpoint('aiApis', 'https://integrate.api.nvidia.com/', { method: 'HEAD' }),
+    );
   }
   if ((unrestricted || scopes.webUrl) && rawWebUrl) {
     tasks.push(
@@ -2156,11 +2793,15 @@ app.post('/api/inspect', async (req: Request, res: Response) => {
 
     const hasPkgJson = contents.some((c) => c.type === 'file' && c.name === 'package.json');
     const readmeEntry = contents.find((c) => c.type === 'file' && /^readme(\.[a-z]+)?$/i.test(c.name));
+    const envExampleEntry = contents.find((c) => c.type === 'file' && /^\.env\.(example|sample|template)$/i.test(c.name));
 
-    const [pkgResp, readmeResp] = await Promise.all([
+    const [pkgResp, readmeResp, envResp] = await Promise.all([
       hasPkgJson ? fetchGh(`${baseUrl}/contents/package.json`, 15000, 0).catch(() => null) : Promise.resolve(null),
       readmeEntry
         ? fetchGh(`${baseUrl}/contents/${encodeURIComponent(readmeEntry.name)}`, 15000, 0).catch(() => null)
+        : Promise.resolve(null),
+      envExampleEntry
+        ? fetchGh(`${baseUrl}/contents/${encodeURIComponent(envExampleEntry.name)}`, 15000, 0).catch(() => null)
         : Promise.resolve(null),
     ]);
 
@@ -2180,6 +2821,14 @@ app.post('/api/inspect', async (req: Request, res: Response) => {
       }
     }
 
+    let rawEnvExample: string | null = null;
+    if (envResp && envResp.ok) {
+      const envMeta = (await envResp.json().catch(() => ({}))) as { content?: string; encoding?: string };
+      if (envMeta.content && envMeta.encoding === 'base64') {
+        rawEnvExample = Buffer.from(envMeta.content.replace(/\n/g, ''), 'base64').toString('utf-8').slice(0, 65536);
+      }
+    }
+
     let readmeExcerpt = '';
     if (readmeResp && readmeResp.ok) {
       const readmeMeta = (await readmeResp.json().catch(() => ({}))) as { content?: string; encoding?: string };
@@ -2195,7 +2844,12 @@ app.post('/api/inspect', async (req: Request, res: Response) => {
       }
     }
 
-    const detected = detectStack(contents, repoData.language, pkgJson);
+    const aiRequirements = detectAiRequirements({
+      pkgJson,
+      rawEnvExample,
+      sourceSnippets: [readmeExcerpt],
+    });
+    const detected = detectStack(contents, repoData.language, pkgJson, aiRequirements.usesAi);
 
     const payload: Record<string, unknown> = {
       owner: repoData.owner.login,
@@ -2222,6 +2876,7 @@ app.post('/api/inspect', async (req: Request, res: Response) => {
           typeof (pkgJson.scripts as Record<string, unknown> | undefined)?.build === 'string',
       ),
       sourceKind: 'github',
+      aiRequirements,
       detected,
       inspectedAt: new Date().toISOString(),
     };
@@ -2403,7 +3058,17 @@ app.post(
           ? pkgJson.description.trim()
           : `Local archive imported from ${baseName}.zip (${relativeEntries.filter((e) => !e.entry.dir).length} files inspected).`;
 
-      const detected = detectStack(contents, primaryLanguage, pkgJson);
+      let rawEnvExample: string | null = null;
+      const envEntry = relativeEntries.find((i) => !i.entry.dir && /^\.env\.(example|sample|template)$/i.test(i.rel));
+      if (envEntry) {
+        rawEnvExample = (await envEntry.entry.async('string')).slice(0, MAX_ZIP_TEXT_READ);
+      }
+      const aiRequirements = detectAiRequirements({
+        pkgJson,
+        rawEnvExample,
+        sourceSnippets: [readmeExcerpt],
+      });
+      const detected = detectStack(contents, primaryLanguage, pkgJson, aiRequirements.usesAi);
 
       // Extract web files into a bounded in-memory preview & EXE embedding session
       prunePreviewSessions();
@@ -2534,6 +3199,7 @@ app.post(
         isSourceOnlyVite,
         hasBuildScript,
         embeddedFileCount,
+        aiRequirements,
         detected,
         inspectedAt: new Date().toISOString(),
       });
@@ -2558,6 +3224,7 @@ interface BuildJobResult {
   buildDurationMs: number;
   builtDir: string;
   hasFullStackBackend?: boolean;
+  aiRequirements?: AiRequirementsInfo;
 }
 
 type BuildJobStage = 'extracting' | 'installing' | 'building' | 'packaging' | 'ready' | 'failed';
@@ -3351,6 +4018,15 @@ process.exit(res.status ?? 1);
       }
 
       const serverBundled = await tryBundleRepoServer(tempDir, pushLog);
+      const aiRequirements = scanWorkspaceAiRequirements(tempDir, pkgJson);
+      if (aiRequirements.usesAi) {
+        const providerNames = aiRequirements.providers.map((p) => p.name).join(', ');
+        const keyNames = aiRequirements.detectedEnvVars.join(', ');
+        pushLog(
+          'info',
+          `Detected AI Model API integration (${providerNames || 'AI SDK'}). Desktop executables read ${keyNames || 'API keys'} from a local .env next to the .exe or ~/.bloodforge/.env.`,
+        );
+      }
 
       let totalBytes = 0;
       for (const buf of builtFiles.values()) totalBytes += buf.length;
@@ -3367,6 +4043,8 @@ process.exit(res.status ?? 1);
         files: builtFiles,
         serverBundle: serverBundled?.bundle,
         serverEntry: serverBundled?.entry,
+        serverRuntimeAssets: serverBundled?.runtimeAssets,
+        aiRequirements,
       });
 
       const durationMs = Date.now() - startedAt;
@@ -3382,6 +4060,7 @@ process.exit(res.status ?? 1);
         buildDurationMs: durationMs,
         builtDir: outputDirRel,
         hasFullStackBackend: Boolean(serverBundled),
+        aiRequirements,
       };
       job.stage = 'ready';
       job.status = 'ready';
@@ -3686,6 +4365,18 @@ self.addEventListener("fetch", (e) => {
       fs.writeFileSync(serverBundlePath, session.serverBundle);
     }
 
+    const hasRuntimeAssets = Boolean(
+      hasServerBundle && session?.serverRuntimeAssets && session.serverRuntimeAssets.size > 0,
+    );
+    const runtimeAssetsPath = path.join(tempDir, 'embedded_runtime.json');
+    if (hasRuntimeAssets && session?.serverRuntimeAssets) {
+      const rtObj: Record<string, string> = {};
+      for (const [relPath, buf] of session.serverRuntimeAssets.entries()) {
+        rtObj[relPath] = buf.toString('base64');
+      }
+      fs.writeFileSync(runtimeAssetsPath, JSON.stringify(rtObj));
+    }
+
     const launcherCode = buildWindowsLauncherCode({
       appTitle,
       packageName: safePkg,
@@ -3696,18 +4387,23 @@ self.addEventListener("fetch", (e) => {
       repoUrl,
       hasEmbeddedAssets,
       hasServerBundle,
+      hasRuntimeAssets,
+      aiEnvVars: session?.aiRequirements?.detectedEnvVars,
+      envExampleContent: session?.aiRequirements?.envExampleContent,
     });
     fs.writeFileSync(launcherPath, launcherCode, 'utf-8');
 
+    if (hasServerBundle) writeDevToolStubs(tempDir);
+
     const compileArgs = ['build', '--compile', `--target=${spec.bunTarget}`];
     if (spec.hideConsole) compileArgs.push('--windows-hide-console');
-    if (hasServerBundle) compileArgs.push(...FULLSTACK_EXTERNAL_FLAGS);
     compileArgs.push(launcherPath, '--outfile', outPath);
 
     await execFileAsync('bun', compileArgs, { cwd: tempDir, timeout: 180000 });
 
     // Free intermediate source/assets from RAM-backed tmpfs immediately
     fs.promises.rm(assetsPath, { force: true }).catch(() => {});
+    fs.promises.rm(runtimeAssetsPath, { force: true }).catch(() => {});
     fs.promises.rm(serverBundlePath, { force: true }).catch(() => {});
     fs.promises.rm(launcherPath, { force: true }).catch(() => {});
 
@@ -3723,9 +4419,13 @@ self.addEventListener("fetch", (e) => {
       if (!folder) throw new Error('Could not initialize archive.');
       folder.file(spec.outName, fs.createReadStream(outPath), { unixPermissions: '755' });
       folder.folder('data');
+      const envEx = session?.aiRequirements?.envExampleContent;
+      if (envEx) {
+        folder.file('.env.example', `${envEx}\n`);
+      }
       folder.file(
         'README.txt',
-        `${appTitle} (${target})\n\nRun ./${spec.outName} to launch your desktop app.\n${spec.portable ? 'Local settings are stored inside the data/ folder.\n' : ''}`,
+        `${appTitle} (${target})\n\nRun ./${spec.outName} to launch your desktop app.\n${spec.portable ? 'Local settings are stored inside the data/ folder.\n' : ''}${envEx ? '\nAI & API Keys: Rename .env.example to .env next to the executable (or place .env in ~/.bloodforge/.env) and fill in your API keys.\n' : ''}`,
       );
 
       await new Promise<void>((resolve, reject) => {
@@ -4440,6 +5140,17 @@ npx cap sync android
       fs.writeFileSync(path.join(tempDir, 'server_bundle.js'), session.serverBundle);
     }
 
+    const hasRuntimeAssets = Boolean(
+      hasServerBundle && session?.serverRuntimeAssets && session.serverRuntimeAssets.size > 0,
+    );
+    if (hasRuntimeAssets && session?.serverRuntimeAssets) {
+      const rtObj: Record<string, string> = {};
+      for (const [relPath, buf] of session.serverRuntimeAssets.entries()) {
+        rtObj[relPath] = buf.toString('base64');
+      }
+      fs.writeFileSync(path.join(tempDir, 'embedded_runtime.json'), JSON.stringify(rtObj));
+    }
+
     const launcherCode = buildWindowsLauncherCode({
       appTitle,
       packageName: safePkg,
@@ -4450,12 +5161,16 @@ npx cap sync android
       repoUrl,
       hasEmbeddedAssets,
       hasServerBundle,
+      hasRuntimeAssets,
+      aiEnvVars: session?.aiRequirements?.detectedEnvVars,
+      envExampleContent: session?.aiRequirements?.envExampleContent,
     });
     fs.writeFileSync(launcherPath, launcherCode, 'utf-8');
 
+    if (hasServerBundle) writeDevToolStubs(tempDir);
+
     const compileArgs = ['build', '--compile', `--target=${spec.bunTarget}`];
     if (spec.hideConsole) compileArgs.push('--windows-hide-console');
-    if (hasServerBundle) compileArgs.push(...FULLSTACK_EXTERNAL_FLAGS);
     compileArgs.push(launcherPath, '--outfile', outPath);
 
     await execFileAsync('bun', compileArgs, { cwd: tempDir, timeout: 180000 });
@@ -4471,9 +5186,13 @@ npx cap sync android
       if (!folder) throw new Error('Could not initialize archive.');
       folder.file(spec.outName, fs.createReadStream(outPath), { unixPermissions: '755' });
       folder.folder('data');
+      const envEx = session?.aiRequirements?.envExampleContent;
+      if (envEx) {
+        folder.file('.env.example', `${envEx}\n`);
+      }
       folder.file(
         'README.txt',
-        `${appTitle} (${target})\n\nRun ./${spec.outName} to launch your desktop app.\n${spec.portable ? 'Local settings are stored inside the data/ folder.\n' : ''}`,
+        `${appTitle} (${target})\n\nRun ./${spec.outName} to launch your desktop app.\n${spec.portable ? 'Local settings are stored inside the data/ folder.\n' : ''}${envEx ? '\nAI & API Keys: Rename .env.example to .env next to the executable (or place .env in ~/.bloodforge/.env) and fill in your API keys.\n' : ''}`,
       );
 
       res.setHeader('Content-Type', 'application/zip');
@@ -4588,6 +5307,17 @@ app.post('/api/build-exe', async (req: Request, res: Response) => {
       fs.writeFileSync(path.join(tempDir, 'server_bundle.js'), session.serverBundle);
     }
 
+    const hasRuntimeAssets = Boolean(
+      hasServerBundle && session?.serverRuntimeAssets && session.serverRuntimeAssets.size > 0,
+    );
+    if (hasRuntimeAssets && session?.serverRuntimeAssets) {
+      const rtObj: Record<string, string> = {};
+      for (const [relPath, buf] of session.serverRuntimeAssets.entries()) {
+        rtObj[relPath] = buf.toString('base64');
+      }
+      fs.writeFileSync(path.join(tempDir, 'embedded_runtime.json'), JSON.stringify(rtObj));
+    }
+
     const launcherCode = buildWindowsLauncherCode({
       appTitle,
       packageName: safePkg,
@@ -4598,15 +5328,19 @@ app.post('/api/build-exe', async (req: Request, res: Response) => {
       repoUrl,
       hasEmbeddedAssets,
       hasServerBundle,
+      hasRuntimeAssets,
+      aiEnvVars: session?.aiRequirements?.detectedEnvVars,
+      envExampleContent: session?.aiRequirements?.envExampleContent,
     });
     fs.writeFileSync(launcherPath, launcherCode, 'utf-8');
+
+    if (hasServerBundle) writeDevToolStubs(tempDir);
 
     const exeArgs = [
       'build',
       '--compile',
       '--target=bun-windows-x64',
       '--windows-hide-console',
-      ...(hasServerBundle ? FULLSTACK_EXTERNAL_FLAGS : []),
       launcherPath,
       '--outfile',
       exePath,
@@ -4624,9 +5358,13 @@ app.post('/api/build-exe', async (req: Request, res: Response) => {
       if (!folder) throw new Error('Could not initialize portable archive.');
       folder.file(exeName, fs.createReadStream(exePath));
       folder.folder('data');
+      const envEx = session?.aiRequirements?.envExampleContent;
+      if (envEx) {
+        folder.file('.env.example', `${envEx}\n`);
+      }
       folder.file(
         'README.txt',
-        `${appTitle} — Portable Windows 64-bit Desktop App\n\nDouble-click ${exeName} to launch.\nSettings and session cache are stored inside the local data\\ folder.\n`,
+        `${appTitle} — Portable Windows 64-bit Desktop App\n\nDouble-click ${exeName} to launch.\nSettings and session cache are stored inside the local data\\ folder.\n${envEx ? '\nAI & API Keys: Rename .env.example to .env next to the .exe (or inside data\\.env) and add your API keys.\n' : ''}`,
       );
 
       res.setHeader('Content-Type', 'application/zip');
@@ -5021,14 +5759,38 @@ async function buildArtifactInMemory(params: {
     if (hasServerBundle && session?.serverBundle) {
       fs.writeFileSync(path.join(tempDir, 'server_bundle.js'), session.serverBundle);
     }
+    const hasRuntimeAssets = Boolean(
+      hasServerBundle && session?.serverRuntimeAssets && session.serverRuntimeAssets.size > 0,
+    );
+    if (hasRuntimeAssets && session?.serverRuntimeAssets) {
+      const rtObj: Record<string, string> = {};
+      for (const [relPath, buf] of session.serverRuntimeAssets.entries()) {
+        rtObj[relPath] = buf.toString('base64');
+      }
+      fs.writeFileSync(path.join(tempDir, 'embedded_runtime.json'), JSON.stringify(rtObj));
+    }
     fs.writeFileSync(
       launcherPath,
-      buildWindowsLauncherCode({ appTitle, packageName: safePkg, width, height, portable: spec.portable, appUrl, repoUrl, hasEmbeddedAssets, hasServerBundle }),
+      buildWindowsLauncherCode({
+        appTitle,
+        packageName: safePkg,
+        width,
+        height,
+        portable: spec.portable,
+        appUrl,
+        repoUrl,
+        hasEmbeddedAssets,
+        hasServerBundle,
+        hasRuntimeAssets,
+        aiEnvVars: session?.aiRequirements?.detectedEnvVars,
+        envExampleContent: session?.aiRequirements?.envExampleContent,
+      }),
       'utf-8',
     );
+    if (hasServerBundle) writeDevToolStubs(tempDir);
+
     const args = ['build', '--compile', `--target=${spec.bunTarget}`];
     if (spec.hideConsole) args.push('--windows-hide-console');
-    if (hasServerBundle) args.push(...FULLSTACK_EXTERNAL_FLAGS);
     args.push(launcherPath, '--outfile', outPath);
     await execFileAsync('bun', args, { cwd: tempDir, timeout: 180000 });
     if (!fs.existsSync(outPath)) throw new Error('Compiler did not produce executable output.');
@@ -5039,7 +5801,11 @@ async function buildArtifactInMemory(params: {
       if (!folder) throw new Error('Could not initialize release archive.');
       folder.file(spec.outName, fs.readFileSync(outPath), { unixPermissions: '755' });
       folder.folder('data');
-      folder.file('README.txt', `${appTitle} (${target})\n\nRun ./${spec.outName} to launch your app.\n`);
+      const envEx = session?.aiRequirements?.envExampleContent;
+      if (envEx) {
+        folder.file('.env.example', `${envEx}\n`);
+      }
+      folder.file('README.txt', `${appTitle} (${target})\n\nRun ./${spec.outName} to launch your app.\n${envEx ? '\nAI & API Keys: Rename .env.example to .env next to the executable.\n' : ''}`);
       const buffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE', compressionOptions: { level: 3 } });
       cleanup();
       return { fileName: `${spec.outName}.zip`, contentType: 'application/zip', buffer, cleanup: () => {} };
@@ -6318,6 +7084,11 @@ app.post('/api/export/self-prepare', async (req: Request, res: Response) => {
       { cwd: __dirname, timeout: 60000 },
     );
 
+    const selfEnvExPath = path.resolve(__dirname, '.env.example');
+    const selfEnvExample = fs.existsSync(selfEnvExPath)
+      ? sanitizeEnvExampleText(fs.readFileSync(selfEnvExPath, 'utf-8'))
+      : 'GEMINI_API_KEY="MY_GEMINI_API_KEY"\nGITHUB_TOKEN=""';
+
     const launcherCode = buildWindowsLauncherCode({
       appTitle: 'BloodForge',
       packageName: 'bloodforge',
@@ -6328,15 +7099,18 @@ app.post('/api/export/self-prepare', async (req: Request, res: Response) => {
       repoUrl: 'https://github.com',
       hasEmbeddedAssets: true,
       hasServerBundle: true,
+      aiEnvVars: ['GEMINI_API_KEY', 'GITHUB_TOKEN'],
+      envExampleContent: selfEnvExample,
     });
     fs.writeFileSync(launcherPath, launcherCode, 'utf-8');
+
+    writeDevToolStubs(tempDir);
 
     const compileArgs = [
       'build',
       '--compile',
       `--target=${spec.bunTarget}`,
       ...(spec.hideConsole ? ['--windows-hide-console'] : []),
-      ...FULLSTACK_EXTERNAL_FLAGS,
       launcherPath,
       '--outfile',
       outPath,
@@ -6359,9 +7133,10 @@ app.post('/api/export/self-prepare', async (req: Request, res: Response) => {
       if (!folder) throw new Error('Could not initialize archive.');
       folder.file(spec.outName, fs.createReadStream(outPath), { unixPermissions: '755' });
       folder.folder('data');
+      folder.file('.env.example', `${selfEnvExample}\n`);
       folder.file(
         'README.txt',
-        `BloodForge Full-Stack Desktop (${targetRaw})\n\nRuns the complete BloodForge frontend and Express API server locally on 127.0.0.1.\n`,
+        `BloodForge Full-Stack Desktop (${targetRaw})\n\nRuns the complete BloodForge frontend and Express API server locally on 127.0.0.1.\nRename .env.example to .env next to the executable (or place .env in ~/.bloodforge/.env) to supply GITHUB_TOKEN or AI keys for packaged apps.\n`,
       );
       await new Promise<void>((resolve, reject) => {
         const ws = fs.createWriteStream(zipPath);

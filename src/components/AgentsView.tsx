@@ -34,6 +34,7 @@ const DEFAULT_POLICY: AgentNetworkPolicy = {
   webUrl: true,
   pages: true,
   releases: true,
+  aiApis: true,
 };
 
 const EXPORT_OPTIONS: Array<{ id: ExportTargetId; en: string; ar: string }> = [
@@ -79,6 +80,13 @@ const SCOPE_META: Record<
     descEn: 'Used to publish compiled desktop or mobile files as GitHub Releases.',
     descAr: 'يُستخدم لنشر الملفات المبنية كإصدارات على غيت هاب.',
   },
+  aiApis: {
+    host: 'generativelanguage.googleapis.com · api.openai.com · api.anthropic.com · openrouter.ai · integrate.api.nvidia.com',
+    labelEn: 'AI Model APIs (Gemini / OpenAI / NVIDIA / etc.)',
+    labelAr: 'واجهات نماذج الذكاء الاصطناعي (Gemini / OpenAI / وغيرها)',
+    descEn: 'Allows AI-powered desktop apps to connect directly to external AI inference APIs using your local .env credentials.',
+    descAr: 'يسمح لتطبيقات سطح المكتب المدعومة بالذكاء الاصطناعي بالاتصال مباشرة بواجهات النماذج عبر HTTPS باستخدام ملف .env المحلي.',
+  },
 };
 
 const TASK_REQUIRED_SCOPE: Record<AgentTaskKind, AgentNetworkScope | null> = {
@@ -123,6 +131,7 @@ function loadPolicy(): AgentNetworkPolicy {
       webUrl: parsed.webUrl !== false,
       pages: parsed.pages !== false,
       releases: parsed.releases !== false,
+      aiApis: parsed.aiApis !== false,
     };
   } catch {
     return DEFAULT_POLICY;
@@ -200,10 +209,18 @@ export function AgentsView({
       webUrl: (customScopes?.webUrl ?? policy.webUrl) && Boolean(config?.appUrl?.trim()),
       pages: customScopes?.pages ?? policy.pages,
       releases: customScopes?.releases ?? policy.releases,
+      aiApis: customScopes?.aiApis ?? policy.aiApis,
     };
     const customUrls = (extraUrl ?? customCheckUrl).trim() ? [(extraUrl ?? customCheckUrl).trim()] : [];
 
-    if (!isUnrestricted && !activeScopes.github && !activeScopes.webUrl && !activeScopes.pages && !activeScopes.releases) {
+    if (
+      !isUnrestricted &&
+      !activeScopes.github &&
+      !activeScopes.webUrl &&
+      !activeScopes.pages &&
+      !activeScopes.releases &&
+      !activeScopes.aiApis
+    ) {
       appendLog(
         'blocked',
         isAr
@@ -440,6 +457,17 @@ export function AgentsView({
       steps: [
         { id: 'g1', kind: 'check_connectivity', label: isAr ? 'فحص الاتصال' : 'Check Connectivity' },
         { id: 'g2', kind: 'open_github_pages', label: isAr ? 'فتح صفحات github.io' : 'Open Pages & Actions' },
+      ],
+    },
+    {
+      id: 'ai-apis-readiness',
+      title: isAr ? 'وكيل جاهزية واجهات الذكاء الاصطناعي' : 'AI Model APIs Readiness Agent',
+      desc: isAr
+        ? 'يفحص الاتصال المباشر بواجهات نماذج الذكاء الاصطناعي (Gemini وOpenAI وAnthropic وOpenRouter وNVIDIA) لتأكد من عمل تطبيقات سطح المكتب الذكية.'
+        : 'Tests live HTTPS connectivity to Gemini, OpenAI, Anthropic, OpenRouter, and NVIDIA NIM endpoints for AI-powered desktop apps.',
+      scopes: ['aiApis'],
+      steps: [
+        { id: 'a1', kind: 'check_connectivity', label: isAr ? 'فحص واجهات الذكاء الاصطناعي' : 'Check AI Model APIs' },
       ],
     },
   ];

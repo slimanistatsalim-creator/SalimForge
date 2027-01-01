@@ -14,6 +14,7 @@ import {
   Upload,
 } from 'lucide-react';
 import type {
+  AiRequirementsInfo,
   BloodCapability,
   BloodDialect,
   BuildLogLine,
@@ -507,6 +508,7 @@ export default function App() {
               previewUrl: string;
               fileCount?: number;
               hasFullStackBackend?: boolean;
+              aiRequirements?: AiRequirementsInfo;
             } | null;
             error?: string | null;
           }>(statusResp, lang, 'Could not read build status.');
@@ -541,6 +543,7 @@ export default function App() {
                     isSourceOnlyVite: false,
                     embeddedFileCount: data.result!.fileCount ?? prev.embeddedFileCount,
                     hasFullStackBackend: Boolean(data.result!.hasFullStackBackend),
+                    aiRequirements: data.result!.aiRequirements ?? prev.aiRequirements,
                   }
                 : prev,
             );
