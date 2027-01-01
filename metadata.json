@@ -1,0 +1,6 @@
+{
+  "name": "BloodForge",
+  "description": "Inspect any GitHub repository and generate a native Windows desktop application project written in the Blood programming language, complete with capability manifests, Win32 packaging scripts, and downloadable ZIP bundles.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
